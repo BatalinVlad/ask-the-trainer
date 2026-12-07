@@ -1,0 +1,15 @@
+from fastapi.testclient import TestClient
+
+from app.main import app
+
+
+def test_health_shape():
+    client = TestClient(app)
+    res = client.get("/health")
+    assert res.status_code == 200
+    body = res.json()
+    assert body["api"] == "ok"
+    assert body["stage"] == "vlad-rag"
+    assert body["rag_wired"] is True
+    assert "qdrant" in body
+    assert "openai_key_set" in body

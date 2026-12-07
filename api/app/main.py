@@ -1,0 +1,273 @@
+import json
+from contextlib import asynccontextmanager
+from pathlib import Path
+from uuid import UUID
+
+import httpx
+from fastapi import Depends, FastAPI, File, HTTPException, UploadFile
+from fastapi.middleware.cors import CORSMiddleware
+from pydantic import BaseModel, Field
+from sqlmodel import Session, select
+
+from app import ingest, prompting, retrieval
+from app.config import get_settings
+from app.db import StyleCard, Trainer, get_session, init_db
+from app.llm import REFUSAL, chat_complete
+from app.qdrant_store import ensure_collection, points_count
+
+STAGE = "vlad-rag"
+
+
+@asynccontextmanager
+async def lifespan(_app: FastAPI):
+    init_db()
+    try:
+        ensure_collection()
+    except Exception:
+        pass
+    yield
+
+
+app = FastAPI(title="Ask the Trainer", version="0.2.0", lifespan=lifespan)
+app.add_middleware(
+    CORSMiddleware,
+    allow_origins=[o.strip() for o in get_settings().cors_origins.split(",") if o.strip()],
+    allow_methods=["*"],
+    allow_headers=["*"],
+)
+
+
+class AskBody(BaseModel):
+    trainer_id: UUID
+    question: str = Field(min_length=1)
+
+
+class TrainerCreate(BaseModel):
+    name: str
+    slug: str
+
+
+def _qdrant_status() -> dict:
+    settings = get_settings()
+    url = settings.qdrant_url.rstrip("/")
+    try:
+        ready = httpx.get(f"{url}/readyz", timeout=2.0)
+        collections: list[str] = []
+        try:
+            from app.qdrant_store import get_client
+
+            collections = [c.name for c in get_client().get_collections().collections]
+        except Exception:
+            pass
+        return {
+            "ok": ready.status_code == 200,
+            "url": url,
+            "collections": collections,
+            "points": points_count() if ready.status_code == 200 else 0,
+            "error": None if ready.status_code == 200 else ready.text,
+        }
+    except Exception as exc:
+        return {"ok": False, "url": url, "collections": [], "points": 0, "error": str(exc)}
+
+
+def _require_openai() -> None:
+    if not get_settings().openai_api_key:
+        raise HTTPException(
+            status_code=503,
+            detail="OPENAI_API_KEY is missing. Add it to .env and retry.",
+        )
+
+
+def _trainer_or_404(session: Session, trainer_id: UUID) -> Trainer:
+    trainer = session.get(Trainer, trainer_id)
+    if trainer is None:
+        raise HTTPException(status_code=404, detail="trainer not found")
+    return trainer
+
+
+@app.get("/health")
+def health():
+    qdrant = _qdrant_status()
+    settings = get_settings()
+    sqlite_path = Path(settings.sqlite_path)
+    indexed = qdrant.get("points", 0)
+    return {
+        "ok": qdrant["ok"],
+        "stage": STAGE,
+        "rag_wired": True,
+        "score_threshold": settings.score_threshold,
+        "api": "ok",
+        "qdrant": qdrant,
+        "openai_key_set": bool(settings.openai_api_key),
+        "indexed_points": indexed,
+        "sqlite": {
+            "ok": True,
+            "path": str(sqlite_path),
+            "exists": sqlite_path.exists(),
+        },
+    }
+
+
+@app.get("/trainers")
+def list_trainers(session: Session = Depends(get_session)):
+    trainers = session.exec(select(Trainer)).all()
+    return [
+        {"id": t.id, "slug": t.slug, "name": t.name, "created_at": t.created_at}
+        for t in trainers
+    ]
+
+
+@app.post("/trainers")
+def create_trainer(body: TrainerCreate, session: Session = Depends(get_session)):
+    existing = session.exec(select(Trainer).where(Trainer.slug == body.slug)).first()
+    if existing:
+        raise HTTPException(status_code=409, detail="slug already exists")
+    trainer = Trainer(name=body.name, slug=body.slug)
+    session.add(trainer)
+    session.commit()
+    session.refresh(trainer)
+    return {"id": trainer.id, "slug": trainer.slug, "name": trainer.name}
+
+
+@app.post("/seed")
+def seed_vlad(session: Session = Depends(get_session)):
+    """Upsert synthetic Vlad, load style card, chunk/embed docs into Qdrant."""
+    trainer = session.exec(select(Trainer).where(Trainer.slug == "vlad")).first()
+    created = False
+    if trainer is None:
+        trainer = Trainer(name="Vlad", slug="vlad")
+        session.add(trainer)
+        session.commit()
+        session.refresh(trainer)
+        created = True
+
+    card_path = Path(get_settings().data_dir) / "trainers" / "vlad" / "style_card.json"
+    if card_path.exists():
+        payload = json.loads(card_path.read_text(encoding="utf-8"))
+        card = session.exec(select(StyleCard).where(StyleCard.trainer_id == trainer.id)).first()
+        if card is None:
+            card = StyleCard(trainer_id=trainer.id)
+            session.add(card)
+        card.tone = payload.get("tone")
+        card.typical_answer_length = payload.get("typical_answer_length")
+        card.bluntness = payload.get("bluntness")
+        card.signature_rules = payload.get("signature_rules")
+        card.phrases = payload.get("phrases")
+        session.commit()
+
+    docs_dir = Path(get_settings().data_dir) / "trainers" / "vlad" / "docs"
+    doc_files = sorted(p.name for p in docs_dir.glob("*.md")) if docs_dir.exists() else []
+    ingest_result = None
+    if get_settings().openai_api_key:
+        try:
+            ingest_result = ingest.ingest_vlad_docs(session, trainer)
+        except Exception as exc:
+            raise HTTPException(status_code=502, detail=f"ingest failed: {exc}") from exc
+    else:
+        raise HTTPException(
+            status_code=503,
+            detail="OPENAI_API_KEY is missing. Seed needs embeddings for Stage 1.",
+        )
+
+    return {
+        "trainer": {"id": trainer.id, "slug": trainer.slug, "name": trainer.name},
+        "created": created,
+        "style_card_loaded": card_path.exists(),
+        "doc_files": doc_files,
+        "ingest": ingest_result,
+    }
+
+
+@app.post("/trainers/{trainer_id}/documents")
+async def upload_document(
+    trainer_id: UUID,
+    file: UploadFile = File(...),
+    session: Session = Depends(get_session),
+):
+    _require_openai()
+    trainer = _trainer_or_404(session, trainer_id)
+    filename = file.filename or "upload.md"
+    data = await file.read()
+    try:
+        return ingest.ingest_bytes(session, trainer, filename=filename, data=data)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    except Exception as exc:
+        raise HTTPException(status_code=502, detail=f"ingest failed: {exc}") from exc
+
+
+@app.get("/trainers/{trainer_id}/chunks")
+def trainer_chunks(
+    trainer_id: UUID,
+    doc_id: UUID | None = None,
+    session: Session = Depends(get_session),
+):
+    _trainer_or_404(session, trainer_id)
+    try:
+        return retrieval.list_chunks(trainer_id=trainer_id, doc_id=doc_id)
+    except Exception as exc:
+        raise HTTPException(status_code=502, detail=f"qdrant read failed: {exc}") from exc
+
+
+@app.get("/eval/questions")
+def eval_questions():
+    path = Path(get_settings().eval_path)
+    if not path.exists():
+        raise HTTPException(status_code=404, detail=f"missing {path}")
+    rows = []
+    for line in path.read_text(encoding="utf-8").splitlines():
+        line = line.strip()
+        if line:
+            rows.append(json.loads(line))
+    return rows
+
+
+@app.post("/ask")
+def ask(body: AskBody, session: Session = Depends(get_session)):
+    _require_openai()
+    trainer = _trainer_or_404(session, body.trainer_id)
+    settings = get_settings()
+    try:
+        result = retrieval.search(trainer_id=trainer.id, question=body.question)
+    except Exception as exc:
+        raise HTTPException(status_code=502, detail=f"retrieval failed: {exc}") from exc
+
+    if not result.chunks or result.max_score < settings.score_threshold:
+        return {
+            "answer": REFUSAL,
+            "citations": [],
+            "trace": {
+                "chunks": result.chunks,
+                "style_examples": [],
+                "max_score": result.max_score,
+                "threshold": settings.score_threshold,
+                "refused": True,
+                "reason": "score_gate" if result.chunks else "no_hits",
+                "question": body.question,
+                "trainer_slug": trainer.slug,
+                "chat_called": False,
+            },
+        }
+
+    messages = prompting.build_messages(body.question, result.chunks)
+    try:
+        answer = chat_complete(messages)
+    except Exception as exc:
+        raise HTTPException(status_code=502, detail=f"chat failed: {exc}") from exc
+
+    refused = answer.strip() == REFUSAL
+    return {
+        "answer": answer,
+        "citations": prompting.citations_from_answer(answer, result.chunks),
+        "trace": {
+            "chunks": result.chunks,
+            "style_examples": [],
+            "max_score": result.max_score,
+            "threshold": settings.score_threshold,
+            "refused": refused,
+            "reason": "model_refusal" if refused else "answered",
+            "question": body.question,
+            "trainer_slug": trainer.slug,
+            "chat_called": True,
+        },
+    }

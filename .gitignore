@@ -10,6 +10,7 @@ __pycache__/
 *.py[cod]
 *.egg-info/
 .pytest_cache/
+api/app/_tiktoken_cache/
 .mypy_cache/
 .ruff_cache/
 

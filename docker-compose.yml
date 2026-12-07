@@ -1,0 +1,26 @@
+services:
+  qdrant:
+    image: qdrant/qdrant:v1.15.1
+    ports:
+      - "6333:6333"
+    volumes:
+      - qdrant_storage:/qdrant/storage
+  api:
+    profiles: ["full"]
+    build: ./api
+    ports:
+      - "8000:8000"
+    environment:
+      OPENAI_API_KEY: ${OPENAI_API_KEY:-}
+      QDRANT_URL: http://qdrant:6333
+      SQLITE_PATH: /data/app.sqlite
+      DATA_DIR: /data
+      EVAL_PATH: /eval/questions.jsonl
+    volumes:
+      - ./data:/data
+      - ./eval:/eval
+    depends_on:
+      - qdrant
+
+volumes:
+  qdrant_storage:

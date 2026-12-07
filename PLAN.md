@@ -10,7 +10,9 @@ This build is **one good, working coach**. `trainer_id` stays on every chunk and
 
 Portfolio goal: RAG you can debug (chunking, hybrid retrieval, score-gated refusal, citations, traces, eval). The demo is: ask Vlad, see a cited answer and the trace, then one honest refusal.
 
-**Content:** synthetic Vlad seed in `data/trainers/vlad/` (labeled in every file). Real PII-stripped docs can replace it later. Do not scaffold the app until Stage 0 starts.
+**Content:** synthetic Vlad seed in `data/trainers/vlad/` (labeled in every file). Real PII-stripped docs can replace it later.
+
+**Current slice:** Stage 1 — Vlad RAG loop (ingest, hybrid search, score-gated `/ask`, debug traces). Voice + admin are Stage 2.
 
 ---
 
@@ -200,7 +202,7 @@ Do not start Stage 0 until you say go. Each stage ends with something runnable.
 - `.env.example`.
 - SQLModel models: Trainer, Document, StyleCard (nullable).
 
-**Done when:** `docker compose up`, `curl /health` returns ok, Next.js loads.
+**Done when:** `docker compose up`, `curl /health` returns ok (including Qdrant), Next.js debug console loads with status pills. `/ask` may still be a refusal stub.
 
 ### Stage 1 — Vlad RAG loop (days 3–7)
 
