@@ -102,6 +102,8 @@ def citations_from_answer(answer: str, chunks: list[dict]) -> list[dict]:
                 "heading_path": chunk["heading_path"],
                 "chunk_index": chunk["chunk_index"],
                 "snippet": snippet,
+                "trainer_id": chunk.get("trainer_id", ""),
+                "trainer_slug": chunk.get("trainer_slug", ""),
             }
         )
     return citations

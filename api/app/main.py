@@ -15,7 +15,7 @@ from app.db import Document, StyleCard, StyleExample, Trainer, get_session, init
 from app.llm import REFUSAL, chat_complete, embed_query
 from app.qdrant_store import STYLE_COLLECTION, ensure_collection, points_count
 
-STAGE = "eval-ship"
+STAGE = "isolation"
 
 
 @asynccontextmanager
@@ -28,7 +28,7 @@ async def lifespan(_app: FastAPI):
     yield
 
 
-app = FastAPI(title="Ask the Trainer", version="0.3.0", lifespan=lifespan)
+app = FastAPI(title="Ask the Trainer", version="0.4.0", lifespan=lifespan)
 app.add_middleware(
     CORSMiddleware,
     allow_origins=[o.strip() for o in get_settings().cors_origins.split(",") if o.strip()],
@@ -168,57 +168,43 @@ def get_style_card(trainer_id: UUID, session: Session = Depends(get_session)):
     return payload
 
 
-@app.post("/seed")
-def seed_vlad(session: Session = Depends(get_session)):
-    """Upsert synthetic Vlad, docs, style card, and style Q&A embeddings."""
-    trainer = session.exec(select(Trainer).where(Trainer.slug == "vlad")).first()
-    created = False
-    if trainer is None:
-        trainer = Trainer(name="Vlad", slug="vlad")
-        session.add(trainer)
-        session.commit()
-        session.refresh(trainer)
-        created = True
+@app.get("/packs")
+def list_packs():
+    """Seed folders on disk (vlad, nico, …). Not the SQLite trainer list."""
+    return ingest.list_seed_packs()
 
-    card_path = Path(get_settings().data_dir) / "trainers" / "vlad" / "style_card.json"
-    if card_path.exists():
-        payload = json.loads(card_path.read_text(encoding="utf-8"))
-        card = session.exec(select(StyleCard).where(StyleCard.trainer_id == trainer.id)).first()
-        if card is None:
-            card = StyleCard(trainer_id=trainer.id)
-            session.add(card)
-        card.tone = payload.get("tone")
-        card.typical_answer_length = payload.get("typical_answer_length")
-        card.bluntness = payload.get("bluntness")
-        card.signature_rules = payload.get("signature_rules")
-        card.phrases = payload.get("phrases")
-        session.commit()
 
-    docs_dir = Path(get_settings().data_dir) / "trainers" / "vlad" / "docs"
-    doc_files = sorted(p.name for p in docs_dir.glob("*.md")) if docs_dir.exists() else []
-    ingest_result = None
-    style_result = None
-    if get_settings().openai_api_key:
-        try:
-            ingest_result = ingest.ingest_vlad_docs(session, trainer)
-            style_result = ingest.ingest_vlad_style_examples(session, trainer)
-        except Exception as exc:
-            raise HTTPException(status_code=502, detail=f"ingest failed: {exc}") from exc
-    else:
-        raise HTTPException(
-            status_code=503,
-            detail="OPENAI_API_KEY is missing. Seed needs embeddings.",
-        )
-
+def _seed_slugs(slugs: list[str], session: Session) -> dict:
+    _require_openai()
+    if not slugs:
+        raise HTTPException(status_code=404, detail="no seed packs on disk")
+    results = []
+    try:
+        for slug in slugs:
+            results.append(ingest.seed_trainer(session, slug))
+    except FileNotFoundError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+    except Exception as exc:
+        raise HTTPException(status_code=502, detail=f"ingest failed: {exc}") from exc
+    if len(results) == 1:
+        return results[0]
     return {
-        "trainer": {"id": trainer.id, "slug": trainer.slug, "name": trainer.name},
-        "created": created,
-        "style_card_loaded": card_path.exists(),
-        "doc_files": doc_files,
-        "ingest": ingest_result,
-        "style_examples": style_result,
+        "trainers": [row["trainer"] for row in results],
+        "results": results,
         "auth_note": "trainer_id comes from the client picker. This is not security.",
     }
+
+
+@app.post("/seed")
+def seed_all(session: Session = Depends(get_session)):
+    """Ingest every pack under data/trainers/ (one collection, tagged by trainer_id)."""
+    return _seed_slugs([p["slug"] for p in ingest.list_seed_packs()], session)
+
+
+@app.post("/seed/{slug}")
+def seed_slug(slug: str, session: Session = Depends(get_session)):
+    """Ingest this pack (docs + style). Same collection, tagged with trainer_id."""
+    return _seed_slugs([slug], session)
 
 
 @app.get("/trainers/{trainer_id}/documents")

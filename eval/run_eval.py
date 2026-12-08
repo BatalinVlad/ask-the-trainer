@@ -1,6 +1,9 @@
 """Run eval/questions.jsonl against a live /ask. From repo root:
 
     api\\.venv\\Scripts\\python.exe eval/run_eval.py
+    api\\.venv\\Scripts\\python.exe eval/run_eval.py --slug nico
+    api\\.venv\\Scripts\\python.exe eval/run_eval.py --leak
+    api\\.venv\\Scripts\\python.exe eval/run_eval.py --all
 """
 
 from __future__ import annotations
@@ -12,10 +15,17 @@ from pathlib import Path
 
 import httpx
 
-from scoring import markdown_table, score_row, summarize
+from scoring import isolation_ok, markdown_leak_table, markdown_table, score_row, summarize
 
 ROOT = Path(__file__).resolve().parents[1]
 QUESTIONS = ROOT / "eval" / "questions.jsonl"
+
+CONTRAST_PAIRS = (
+    ("vlad-01", "nico-01"),
+    ("vlad-02", "nico-02"),
+    ("vlad-04", "nico-04"),
+    ("vlad-05", "nico-05"),
+)
 
 
 def load_questions(path: Path) -> list[dict]:
@@ -32,49 +42,139 @@ def trainer_id(client: httpx.Client, slug: str) -> str:
     for row in trainers:
         if row.get("slug") == slug:
             return str(row["id"])
-    raise SystemExit(f"no trainer slug={slug!r}. Seed first (POST /seed or the debug console).")
+    raise SystemExit(f"no trainer slug={slug!r}. Seed first (POST /seed/{slug} or the picker).")
 
 
-def maybe_seed(client: httpx.Client, health: dict) -> None:
-    points = health.get("indexed_points") or 0
-    if points > 0:
-        return
-    print("index empty — POST /seed …", file=sys.stderr)
-    res = client.post("/seed")
+def seed_slug(client: httpx.Client, slug: str) -> None:
+    print(f"POST /seed/{slug} …", file=sys.stderr)
+    res = client.post(f"/seed/{slug}")
     res.raise_for_status()
     body = res.json()
     chunks = (body.get("ingest") or {}).get("chunk_count")
-    print(f"seeded {chunks} chunks", file=sys.stderr)
+    print(f"seeded {slug}: {chunks} chunks", file=sys.stderr)
 
 
-def run(base_url: str, slug: str, timeout: float, seed: bool) -> list[dict]:
-    gold = load_questions(QUESTIONS)
-    with httpx.Client(base_url=base_url.rstrip("/"), timeout=timeout) as client:
-        health = client.get("/health").json()
-        if not health.get("openai_key_set"):
-            raise SystemExit("OPENAI_API_KEY is not set on the API.")
-        if seed:
-            maybe_seed(client, health)
-        tid = trainer_id(client, slug)
-        scored = []
-        for row in gold:
-            res = client.post("/ask", json={"trainer_id": tid, "question": row["question"]})
-            res.raise_for_status()
-            scored.append(score_row(row, res.json()))
-            mark = "ok" if scored[-1]["pass"] else "FAIL"
-            print(f"{row['id']}: {mark}", file=sys.stderr)
-        return scored
+def ensure_seeded(client: httpx.Client, slugs: list[str], seed: bool) -> None:
+    if not seed:
+        return
+    for slug in slugs:
+        seed_slug(client, slug)
+
+
+def ask(client: httpx.Client, tid: str, question: str) -> dict:
+    res = client.post("/ask", json={"trainer_id": tid, "question": question})
+    res.raise_for_status()
+    return res.json()
+
+
+def run_slug(client: httpx.Client, gold: list[dict], slug: str) -> list[dict]:
+    tid = trainer_id(client, slug)
+    rows = [row for row in gold if row.get("trainer_slug", slug) == slug]
+    if not rows:
+        raise SystemExit(f"no questions for slug={slug!r} in {QUESTIONS}")
+    scored = []
+    for row in rows:
+        scored.append(score_row(row, ask(client, tid, row["question"])))
+        mark = "ok" if scored[-1]["pass"] else "FAIL"
+        print(f"{row['id']}: {mark}", file=sys.stderr)
+    return scored
+
+
+def collections_ok(health: dict) -> bool:
+    names = (health.get("qdrant") or {}).get("collections") or []
+    chunk_names = [n for n in names if str(n).startswith("chunks")]
+    return chunk_names == ["chunks"]
+
+
+def run_leak(client: httpx.Client, gold: list[dict]) -> list[dict]:
+    health = client.get("/health").json()
+    if not collections_ok(health):
+        names = (health.get("qdrant") or {}).get("collections")
+        raise SystemExit(f"expected one chunks collection, got {names}")
+    by_id = {row["id"]: row for row in gold}
+    vlad_id = trainer_id(client, "vlad")
+    nico_id = trainer_id(client, "nico")
+    scored = []
+    for left_id, right_id in CONTRAST_PAIRS:
+        for gold_id, slug, asked, other in (
+            (left_id, "vlad", vlad_id, nico_id),
+            (right_id, "nico", nico_id, vlad_id),
+        ):
+            row = by_id[gold_id]
+            body = ask(client, asked, row["question"])
+            iso = isolation_ok(body, asked, [other])
+            passed = iso["pass"]
+            scored.append(
+                {
+                    "id": f"leak-{gold_id}",
+                    "in_scope": True,
+                    "hit_at_5": None,
+                    "citation_support": None,
+                    "refused": bool((body.get("trace") or {}).get("refused")),
+                    "refuse_ok": None,
+                    "reason": "isolated" if passed else "leaked",
+                    "dense_max": (body.get("trace") or {}).get("dense_max"),
+                    "chat_called": (body.get("trace") or {}).get("chat_called"),
+                    "pass": passed,
+                    "leaked_chunks": iso["leaked_chunks"],
+                    "missing_trainer_id": iso["missing_trainer_id"],
+                    "trainer_slug": slug,
+                }
+            )
+            mark = "ok" if passed else "FAIL"
+            print(f"leak-{gold_id} ({slug}): {mark}", file=sys.stderr)
+    return scored
+
+
+def print_block(title: str, rows: list[dict], *, leak: bool = False) -> dict:
+    print(f"\n## {title}\n")
+    if leak:
+        print(markdown_leak_table(rows))
+        passed = sum(1 for r in rows if r.get("pass"))
+        return {"n": len(rows), "passed": passed}
+    summary = summarize(rows)
+    print(markdown_table(rows, summary))
+    return summary
 
 
 def main() -> int:
-    parser = argparse.ArgumentParser(description="Eval the 12 Vlad questions against /ask.")
+    parser = argparse.ArgumentParser(description="Eval questions against /ask.")
     parser.add_argument("--base-url", default="http://127.0.0.1:8000")
     parser.add_argument("--slug", default="vlad")
     parser.add_argument("--timeout", type=float, default=60.0)
-    parser.add_argument("--no-seed", action="store_true", help="do not auto-seed an empty index")
+    parser.add_argument("--no-seed", action="store_true", help="do not auto-seed")
+    parser.add_argument(
+        "--leak",
+        action="store_true",
+        help="isolation only: same questions, fail if the other coach appears",
+    )
+    parser.add_argument(
+        "--all",
+        action="store_true",
+        help="vlad gold + nico gold + leak",
+    )
     args = parser.parse_args()
+    gold = load_questions(QUESTIONS)
     try:
-        rows = run(args.base_url, args.slug, args.timeout, seed=not args.no_seed)
+        with httpx.Client(base_url=args.base_url.rstrip("/"), timeout=args.timeout) as client:
+            health = client.get("/health").json()
+            if not health.get("openai_key_set"):
+                raise SystemExit("OPENAI_API_KEY is not set on the API.")
+            if args.all:
+                ensure_seeded(client, ["vlad", "nico"], seed=not args.no_seed)
+                summaries = [
+                    print_block("Vlad", run_slug(client, gold, "vlad")),
+                    print_block("Nico", run_slug(client, gold, "nico")),
+                    print_block("Leak (isolation)", run_leak(client, gold), leak=True),
+                ]
+                failed = any(s["passed"] != s["n"] for s in summaries)
+                return 1 if failed else 0
+            if args.leak:
+                ensure_seeded(client, ["vlad", "nico"], seed=not args.no_seed)
+                summary = print_block("Leak (isolation)", run_leak(client, gold), leak=True)
+                return 0 if summary["passed"] == summary["n"] else 1
+            ensure_seeded(client, [args.slug], seed=not args.no_seed)
+            rows = run_slug(client, gold, args.slug)
     except httpx.ConnectError as exc:
         raise SystemExit(
             f"cannot reach {args.base_url}: {exc}\n"

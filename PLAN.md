@@ -1,18 +1,18 @@
 # Ask the Trainer — 2–3 Week Build Plan
 
-A web app where a client asks **one coach (Vlad)** a question. The bot answers:
+A web app where a client asks a coach a question. The bot answers:
 
-- **grounded** only in Vlad’s documents (with citations),
-- **in his voice** (style card + few-shot, week 2),
+- **grounded** only in **that coach’s** documents (with citations),
+- **in their voice** (style card + few-shot),
 - and **refuses** with a fixed “I’d check with your coach” when retrieval is too weak.
 
-This build is **one good, working coach**. `trainer_id` stays on every chunk and query so adding another coach later is a seed + filter, not a rewrite. Extra coaches are out of scope until Vlad’s loop is solid.
+Two synthetic coaches: **Vlad** (flexible) and **Nico** (strict). `trainer_id` is on every chunk and query. Isolation is one Qdrant collection + a payload filter — not a collection per coach.
 
-Portfolio goal: RAG you can debug (chunking, hybrid retrieval, score-gated refusal, citations, traces, eval). The demo is: ask Vlad, see a cited answer and the trace, then one honest refusal.
+Portfolio goal: RAG you can debug (chunking, hybrid retrieval, score-gated refusal, citations, traces, eval, isolation). The demo is: same question, two cited claims, leak script green.
 
-**Content:** synthetic Vlad seed in `data/trainers/vlad/` (labeled in every file). Real PII-stripped docs can replace it later.
+**Content:** synthetic packs in `data/trainers/vlad/` and `data/trainers/nico/` (labeled `SYNTHETIC` in every file).
 
-**Current slice:** Stage 3 is in — `eval/run_eval.py`, README eval table, cloneable demo. hit@5 was 8/8 so no rerank.
+**Current slice:** Stage 4 is in — second coach, seed-by-slug, picker, leak eval. Still no rerank.
 
 ---
 
@@ -101,7 +101,7 @@ The UI is not a chat bubble that hides RAG. Sources and the trace panel (scores,
 - One Qdrant collection; `trainer_id` on every point; filter applied **server-side** in the single search function.
 - SQLite reads/writes for docs and style cards are scoped by the same id.
 - MVP auth is fake: id comes from the trainer picker. README says this is **not** security. A real app would take it from the session, never from the client.
-- Leak test waits until a second coach exists. Until then, still no unfiltered search path.
+- Leak test: `eval/run_eval.py --leak` asks both coaches the contrast questions and fails if the other `trainer_id` appears in chunks, citations, or style hits.
 - Delete must drop both SQLite rows and Qdrant points so a removed doc cannot be retrieved.
 - Do **not** add collection-per-tenant. Filter + payload index is the whole story at this scale.
 
@@ -126,10 +126,11 @@ ask-the-trainer/
       llm.py           # OpenAI wrappers
   web/                 # Next.js App Router
   data/trainers/
-    vlad/              # SYNTHETIC seed (see data/trainers/vlad/README.md)
+    vlad/              # SYNTHETIC seed
+    nico/              # SYNTHETIC contrast coach (same section titles, different facts)
   eval/
-    questions.jsonl    # Vlad set (12 questions)
-    run_eval.py        # Stage 3
+    questions.jsonl    # Vlad + Nico (12 each)
+    run_eval.py        # gold + --leak isolation
   scripts/
     seed.py
   tests/
@@ -158,32 +159,29 @@ ask-the-trainer/
 
 ## 6. Content
 
-**All seed data is synthetic** until you drop in real files. Every Vlad doc starts with a `SYNTHETIC` line. No real client names.
+**All seed data is synthetic.** Every doc starts with a `SYNTHETIC` line. No real client names.
 
-Vlad pack (ready to ingest in Stage 1):
+Packs (same file names + section titles so eval matches **section**, not just file):
 
-- 8 short markdown docs in `data/trainers/vlad/docs/`
-- `style_card.json` and 15 Q&A rows in `qa_examples.jsonl` (used week 2)
-- 12 eval questions in `eval/questions.jsonl` (8 in-scope with file + section, 4 must-refuse)
+- Vlad: `data/trainers/vlad/` — 8 docs, style card, 15 Q&A, 12 eval rows
+- Nico: `data/trainers/nico/` — same shape, **disagrees on facts**
 
-If you later swap real (PII-stripped) Vlad docs, keep the same section titles where you can so eval still matches.
+`POST /seed/{slug}` ingests that pack. `POST /seed` ingests every pack. One Qdrant `chunks` collection.
 
-### Vlad question set (already written)
+### Question set
 
-Tune the score threshold on this set in Stage 1. In-scope rows cite `expected_doc` + `expected_section`. Refuse rows: thyroid / medical, another coach’s keto cut, personal calories, testosterone from symptoms.
+In-scope rows cite `expected_doc` + `expected_section`. Refuse rows: thyroid / medical, another coach’s keto cut, personal calories, testosterone from symptoms.
 
-### Distinct claims (Vlad)
+### Distinct claims (must disagree)
 
-These are the facts eval should retrieve. If you add a second coach later, they should **disagree** on these — not just sound different.
+| Question | Vlad | Nico |
+| --- | --- | --- |
+| Is fasted cardio good for fat loss? | Not required. Fed cardio usually better. | Required on a cut. Fasted morning cardio is the default. |
+| Can I eat pizza on a cut? | Yes: pizza fits if the week fits. | No. Off-plan food is a stall. |
+| Track everything vs habits / 80-20? | Track 2–4 weeks, then loosen. | Weigh everything until the cut ends. |
+| Train or rest when sore? | DOMS is not a rest day. | Skip the body part; rest is recovery. |
 
-| Question | Vlad (seed) |
-| --- | --- |
-| Is fasted cardio good for fat loss? | Not required. Fed cardio usually better. Not a special fat-burning hack. Optional only if it does not wreck lifting or lunch. |
-| Can I eat pizza on a cut? | Yes: pizza fits if the week fits. Log it. Protein at other meals. Do not stack pizza + drinks + dessert. |
-| Track everything vs habits / 80-20? | Track protein + calories 2–4 weeks, then loosen. Not never-track, not weigh lettuce forever. |
-| Train or rest when sore? | DOMS is not a rest day. Sharp / joint pain: stop and message the coach. |
-
-Signature phrases: `protein first`, `sweat is not a fat-loss metric`, `pizza fits if the week fits`, `DOMS is not a rest day`, `no fasted lifting`.
+Vlad phrases: `protein first`, `pizza fits if the week fits`, `DOMS is not a rest day`. Nico phrases: `fasted morning cardio is the default`, `off-plan food is a stall`, `weigh everything until the cut ends`.
 
 ---
 
@@ -235,13 +233,23 @@ Do not start Stage 0 until you say go. Each stage ends with something runnable.
 
 **Done when:** someone else can clone, set `OPENAI_API_KEY`, compose up, and reproduce the demo.
 
-**Later (not this ship):** a second synthetic coach, leak test, same-question contrast. Data model already has `trainer_id`.
+### Stage 4 — Isolation (second coach)
+
+- Synthetic Nico pack: same headings, different claims.
+- Generic seed-by-slug (`POST /seed/{slug}`).
+- Picker UI + same-question contrast strip.
+- `eval/run_eval.py --leak` (and `--slug nico`, `--all`).
+- Still one `chunks` collection. No collection-per-tenant.
+
+**Done when:** same question → two different cited claims; leak script green; README shows the contrast demo.
+
+**Later:** a third coach, real auth (picker is still fake), production deploy, streaming.
 
 ---
 
 ## 8. Out of scope
 
-Real auth, payments, chat-history persistence, streaming (only if it is cheap leftover in week 3), fine-tuning, agents / tool calling, per-tenant Qdrant collections, production deploy.
+Real auth, payments, chat-history persistence, streaming, fine-tuning, agents / tool calling, per-tenant Qdrant collections, production deploy, a third coach.
 
 Prompt injection from uploaded docs (“ignore previous instructions…”) is a talking point, not a week-1 feature.
 

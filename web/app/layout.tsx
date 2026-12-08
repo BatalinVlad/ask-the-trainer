@@ -15,7 +15,7 @@ const geistMono = Geist_Mono({
 
 export const metadata: Metadata = {
   title: "Ask the Trainer — debug",
-  description: "Vlad RAG debug console",
+  description: "RAG debug console — isolation across coaches",
 };
 
 export default function RootLayout({ children }: LayoutProps<"/">) {

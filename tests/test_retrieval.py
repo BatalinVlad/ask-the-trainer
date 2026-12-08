@@ -11,6 +11,8 @@ def _point(pid: str, score: float, heading: str = "Creatine"):
     point.id = pid
     point.score = score
     point.payload = {
+        "trainer_id": "trainer-1",
+        "trainer_slug": "vlad",
         "doc_title": "Supplements",
         "filename": "supplements.md",
         "heading_path": heading,
@@ -89,6 +91,8 @@ def test_gate_uses_prefetch_dense_max_not_rrf_topk(mock_get_client, _ensure, _em
     assert result.max_score == 0.80
     assert result.chunks[0]["id"] == "sparse-win"
     assert result.chunks[0]["score"] == 0.10
+    assert result.chunks[0]["trainer_id"] == "trainer-1"
+    assert result.chunks[0]["trainer_slug"] == "vlad"
 
 
 @patch("app.retrieval.get_settings", _settings)

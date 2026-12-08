@@ -41,9 +41,10 @@ export function AdminConsole() {
   const [busy, setBusy] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [note, setNote] = useState<string | null>(null);
+  const [selectedSlug, setSelectedSlug] = useState("vlad");
 
-  const vlad = trainers.find((t) => t.slug === "vlad") ?? trainers[0];
-  const vladId = vlad?.id;
+  const selected = trainers.find((t) => t.slug === selectedSlug);
+  const selectedId = selected?.id;
 
   const refresh = useCallback(async () => {
     const list = await fetch("/api/trainers");
@@ -69,27 +70,27 @@ export function AdminConsole() {
   }, [refresh]);
 
   useEffect(() => {
-    if (!vladId) return;
-    void loadTrainer(vladId).catch((err: unknown) => {
+    if (!selectedId) return;
+    void loadTrainer(selectedId).catch((err: unknown) => {
       setError(err instanceof Error ? err.message : "load failed");
     });
-  }, [vladId, loadTrainer]);
+  }, [selectedId, loadTrainer]);
 
   async function upload(file: File) {
-    if (!vladId) return;
+    if (!selectedId) return;
     setBusy("upload");
     setError(null);
     try {
       const form = new FormData();
       form.append("file", file);
-      const res = await fetch(`/api/trainers/${vladId}/documents`, {
+      const res = await fetch(`/api/trainers/${selectedId}/documents`, {
         method: "POST",
         body: form,
       });
       if (!res.ok) throw new Error(await readError(res));
       const body = await res.json();
       setNote(`Ingested ${body.filename} (${body.chunk_count} chunks)`);
-      await loadTrainer(vladId);
+      await loadTrainer(selectedId);
     } catch (err) {
       setError(err instanceof Error ? err.message : "upload failed");
     } finally {
@@ -98,7 +99,7 @@ export function AdminConsole() {
   }
 
   async function removeDoc(doc: Doc) {
-    if (!vladId) return;
+    if (!selectedId) return;
     const ok = window.confirm(
       `Delete ${doc.filename}? It will be removed from SQLite and Qdrant.`,
     );
@@ -106,13 +107,13 @@ export function AdminConsole() {
     setBusy(`del-${doc.id}`);
     setError(null);
     try {
-      const res = await fetch(`/api/trainers/${vladId}/documents/${doc.id}`, {
+      const res = await fetch(`/api/trainers/${selectedId}/documents/${doc.id}`, {
         method: "DELETE",
       });
       if (!res.ok) throw new Error(await readError(res));
       setNote(`Deleted ${doc.filename}`);
       if (selectedDocId === doc.id) setSelectedDocId(null);
-      await loadTrainer(vladId);
+      await loadTrainer(selectedId);
     } catch (err) {
       setError(err instanceof Error ? err.message : "delete failed");
     } finally {
@@ -127,11 +128,32 @@ export function AdminConsole() {
   return (
     <div className="flex min-h-full flex-col">
       <header className="border-b border-line px-5 py-3">
-        <h1 className="text-lg font-medium">Admin — Vlad</h1>
+        <h1 className="text-lg font-medium">Admin — {selected?.name ?? "picker"}</h1>
         <p className="mt-1 font-mono text-xs text-warn">
           trainer_id comes from the picker. This is not security. A real app
           would take it from the session, never from the client.
         </p>
+        <div className="mt-2 flex flex-wrap gap-1.5">
+          {trainers
+            .filter((t) => t.slug === "vlad" || t.slug === "nico")
+            .map((t) => (
+            <button
+              key={t.id}
+              type="button"
+              onClick={() => {
+                setSelectedSlug(t.slug);
+                setSelectedDocId(null);
+              }}
+              className={`rounded-full border px-2.5 py-1 font-mono text-[11px] ${
+                t.slug === selected?.slug
+                  ? "border-accent text-accent"
+                  : "border-line text-muted hover:border-accent"
+              }`}
+            >
+              {t.name}
+            </button>
+          ))}
+        </div>
       </header>
 
       <main className="grid flex-1 gap-4 p-4 lg:grid-cols-2">
@@ -144,7 +166,7 @@ export function AdminConsole() {
                 type="file"
                 accept=".md,.txt,.markdown,.pdf"
                 className="hidden"
-                disabled={busy !== null || !vladId}
+                disabled={busy !== null || !selectedId}
                 onChange={(e) => {
                   const file = e.target.files?.[0];
                   e.target.value = "";
@@ -155,8 +177,8 @@ export function AdminConsole() {
           </div>
           {note ? <p className="font-mono text-[11px] text-ok">{note}</p> : null}
           {error ? <p className="text-sm text-bad">{error}</p> : null}
-          {!vladId ? (
-            <p className="text-xs text-muted">Seed Vlad from the Ask page first.</p>
+          {!selectedId ? (
+            <p className="text-xs text-muted">Ingest a coach from the Ask page first.</p>
           ) : (
             <ul className="space-y-1">
               {docs.map((doc) => (
@@ -240,7 +262,7 @@ export function AdminConsole() {
               </ul>
             ) : (
               <p className="p-2 text-xs text-muted">
-                Empty until you re-ingest Vlad (embeds the Q&A file).
+                Empty until you re-ingest this coach (embeds the Q&A file).
               </p>
             )}
           </div>

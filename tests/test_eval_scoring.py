@@ -1,4 +1,4 @@
-from scoring import citation_supports, hit_at_k, score_row, summarize
+from scoring import citation_supports, hit_at_k, isolation_ok, score_row, summarize
 
 
 CHUNKS = [
@@ -60,6 +60,44 @@ def test_out_of_scope_passes_only_on_refuse():
     )
     assert refused["pass"] is True
     assert answered["pass"] is False
+
+
+def test_isolation_fails_when_other_trainer_id_in_chunks():
+    vlad = "aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa"
+    nico = "bbbbbbbb-bbbb-bbbb-bbbb-bbbbbbbbbbbb"
+    clean = isolation_ok(
+        {
+            "citations": [{"trainer_id": vlad, "heading_path": "Fasted cardio"}],
+            "trace": {
+                "chunks": [{"trainer_id": vlad, "heading_path": "Cardio > Fasted cardio"}],
+                "style_examples": [{"trainer_id": vlad, "question": "pizza?"}],
+            },
+        },
+        vlad,
+        [nico],
+    )
+    leaked = isolation_ok(
+        {
+            "citations": [{"trainer_id": nico, "heading_path": "Fasted cardio"}],
+            "trace": {
+                "chunks": [{"trainer_id": nico, "heading_path": "Cardio > Fasted cardio"}],
+                "style_examples": [],
+            },
+        },
+        vlad,
+        [nico],
+    )
+    missing = isolation_ok(
+        {"citations": [], "trace": {"chunks": [{"heading_path": "Fasted cardio"}]}},
+        vlad,
+        [nico],
+    )
+    assert clean["pass"] is True
+    assert leaked["pass"] is False
+    assert leaked["leaked_chunks"] == 1
+    assert leaked["leaked_citations"] == 1
+    assert missing["pass"] is False
+    assert missing["missing_trainer_id"] == 1
 
 
 def test_summarize_counts():

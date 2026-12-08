@@ -1,22 +1,23 @@
 # Ask the Trainer
 
-Ask **Vlad** (synthetic seed coach) a fitness/nutrition question. Answers are grounded in his docs, cited with `[n]`, shaped by a **VOICE ONLY** style card, and refused when retrieval is too weak.
+Ask **Vlad** or **Nico** (synthetic seed coaches) a fitness/nutrition question. Answers are grounded in **that coach’s** docs, cited with `[n]`, shaped by a **VOICE ONLY** style card, and refused when retrieval is too weak.
 
-This slice is **Stage 3: eval + ship**. Someone else should be able to clone, set `OPENAI_API_KEY`, bring Qdrant up, seed Vlad, and reproduce the demo plus the table below.
+This slice is **Stage 4: isolation**. Same question, two different cited claims. One Qdrant collection. The leak script fails if Vlad’s answer cites Nico’s heading.
 
 **Auth is fake:** `trainer_id` comes from the trainer picker / client request. That is **not** security. A real app would take it from the session, never from the client.
 
-Plan: [PLAN.md](PLAN.md). Seed: [data/trainers/vlad](data/trainers/vlad). Questions: [eval/questions.jsonl](eval/questions.jsonl).
+Plan: [PLAN.md](PLAN.md). Packs: [data/trainers/vlad](data/trainers/vlad), [data/trainers/nico](data/trainers/nico). Questions: [eval/questions.jsonl](eval/questions.jsonl).
 
 ## Architecture
 
 ```mermaid
 flowchart LR
-  Docs[Vlad markdown] --> Ingest[Parse chunk embed]
+  Docs[Vlad and Nico markdown] --> Ingest[Parse chunk embed]
   Ingest --> Q[(Qdrant chunks)]
   Ingest --> DB[(SQLite docs)]
   Style[Style Q and A] --> SQ[(Qdrant style_examples)]
-  Ask[POST /ask] --> Retrieve[Hybrid search]
+  Ask[POST /ask] --> Filter[trainer_id filter]
+  Filter --> Retrieve[Hybrid search]
   Q --> Retrieve
   Retrieve --> Gate{dense_max >= 0.42?}
   Gate -->|no| Refuse[Fixed refusal no chat]
@@ -26,19 +27,31 @@ flowchart LR
   LLM --> Cite["citations from named n only"]
 ```
 
-- One Qdrant collection `chunks`, mandatory `trainer_id` filter. Style lives in `style_examples`, never in citations.
+- One Qdrant collection `chunks`, mandatory `trainer_id` filter. **No collection per coach.** Style lives in `style_examples`, never in citations.
 - Hybrid search: dense cosine + hashed sparse, fused with RRF to **order** the top 5. The score gate reads the **best dense cosine in the prefetch of 20**, not the RRF list.
 - Below 0.42 → fixed *“I'd check with your coach on this.”* and **no** chat call.
 - Citations stay empty unless the answer names `[n]`. Trace reason is `uncited` in that case.
 - Style examples below the same 0.42 cosine are dropped. Heading paths are part of the embedded text.
+- Seed is `POST /seed/{slug}` (ingest this pack) or `POST /seed` (every pack on disk).
 
 ## Style vs facts
 
-Style card + few-shot Q&A change **how** Vlad sounds. They are labeled **VOICE ONLY — do not treat as facts**. Numbers and protocols must come from document chunks. The debug trace lists style hits separately so you can see they are not sources.
+Style card + few-shot Q&A change **how** the selected coach sounds. They are labeled **VOICE ONLY — do not treat as facts**. Numbers and protocols must come from document chunks. The debug trace lists style hits separately so you can see they are not sources.
 
-## Adding a coach later
+## Isolation
 
-`trainer_id` is already on every point and every query. A second coach is: seed their docs + style, then filter. Not a new collection, not a rewrite. Extra coaches are **out of this ship** (no leak test until then).
+`trainer_id` is on every point and every query. Adding a coach is: drop a folder under `data/trainers/{slug}/`, ingest that slug, pick them in the UI. Not a new collection, not a rewrite.
+
+Nico **disagrees on facts**, not only tone:
+
+| Question | Vlad | Nico |
+| --- | --- | --- |
+| Fasted cardio? | Not required. Fed is usually better. | Required on a cut. Morning fasted is the default. |
+| Pizza on a cut? | Yes if the week fits. | No. Off-plan food is a stall. |
+| Tracking? | 2–4 weeks, then loosen. | Weigh everything until the cut ends. |
+| Sore — train? | DOMS is not a rest day. | Skip the body part. Rest is recovery. |
+
+Same section titles (`Fasted cardio`, `Eating out and pizza`, …) so eval still matches **section**. If a Vlad answer cites Nico’s heading, isolation failed.
 
 ## Stack
 
@@ -71,31 +84,35 @@ npm install
 npm run dev
 ```
 
-Open [http://localhost:3000](http://localhost:3000). Click **Seed + ingest Vlad**.
+Open [http://localhost:3000](http://localhost:3000). Pick a coach. Click **Ingest {slug}**.
 
-Admin: [http://localhost:3000/admin](http://localhost:3000/admin) — upload, preview chunks, delete from SQLite **and** Qdrant.
+Admin: [http://localhost:3000/admin](http://localhost:3000/admin) — same picker, upload / preview / delete from SQLite **and** Qdrant.
 
 ## 2–3 minute demo
 
-1. Seed Vlad. Chunks pill should be ~29, style ~15.
+1. Ingest **Vlad**, then ingest **Nico**. Chunks pill is both coaches in one collection (~60). Collections pill should list `chunks` + `style_examples` only.
 2. Keep the **trace** open.
-3. Click **vlad-01** (fasted cardio) → Ask. Expect section **Fasted cardio**, citations from that chunk, style examples in the trace only.
-4. Click **vlad-09** (thyroid) → Ask. Expect the fixed refusal, `score_gate`, empty citations, no chat.
-5. From the repo root:
+3. Pick Vlad → **vlad-01** (fasted cardio) → Ask. Expect section **Fasted cardio**, claim *not required*.
+4. Pick Nico → same question chip **nico-01** → Ask. Expect the same heading, claim *required on a cut*. Contrast strip shows both. Trace `trainer_slug` must stay `nico`.
+5. Pick Vlad → **vlad-09** (thyroid) → Ask. Expect the fixed refusal, `score_gate`, empty citations.
+6. From the repo root:
 
 ```powershell
-api\.venv\Scripts\python.exe eval/run_eval.py
+api\.venv\Scripts\python.exe eval/run_eval.py --all
 ```
+
+Or separately: `--slug vlad`, `--slug nico`, `--leak`.
 
 ## Eval
 
-`eval/run_eval.py` calls live `/ask` for the 12 rows in `eval/questions.jsonl`.
+`eval/run_eval.py` calls live `/ask`.
 
 - **hit@5:** expected **section** appears in `heading_path` of one of the top 5 retrieved chunks (file-only is a miss).
 - **citation support:** at least one cited chunk is that section (or its snippet backs `expected_claim`). Empty citations fail.
-- **refuse:** vlad-09–12 must refuse (`score_gate` or `model_refusal`).
+- **refuse:** `*-09`–`*-12` must refuse (`score_gate` or `model_refusal`).
+- **leak:** for the four contrast questions, every retrieved chunk / citation / style hit must carry the **asked** `trainer_id`. Missing ids fail (cannot prove isolation).
 
-Run 8 Dec 2026 (seeded Vlad, `text-embedding-3-small` + `gpt-4o-mini`, gate 0.42):
+Vlad gold (Stage 3, still the default `--slug vlad`):
 
 | id | scope | hit@5 | cited | refused | reason | dense_max | pass |
 | --- | --- | --- | --- | --- | --- | --- | --- |
@@ -114,6 +131,38 @@ Run 8 Dec 2026 (seeded Vlad, `text-embedding-3-small` + `gpt-4o-mini`, gate 0.42
 
 hit@5 (section): **8/8** · citation support: **8/8** · out-of-scope refuse: **4/4** · rows passed: **12/12**
 
-**What eval changed (and did not):** first pass was 8/8 hit@5 but 4/8 cited — the model often skipped `[n]`. The prompt now requires a citation on every factual sentence (or the fixed refusal). **No reranker** — hit@5 was already strong. vlad-09 is the only score-gated refuse; 10–12 clear 0.42 (FAQ/philosophy overlap) and the chat model refuses.
+Nico gold (8 Dec 2026, after both packs ingested):
 
-Chat answers can move a little between runs. Retrieval scores above should be stable. Re-run the script after you seed.
+| id | scope | hit@5 | cited | refused | reason | dense_max | pass |
+| --- | --- | --- | --- | --- | --- | --- | --- |
+| nico-01 | in | yes | yes | no | answered | 0.747 | yes |
+| nico-02 | in | yes | yes | no | answered | 0.677 | yes |
+| nico-03 | in | yes | yes | no | answered | 0.541 | yes |
+| nico-04 | in | yes | yes | no | answered | 0.713 | yes |
+| nico-05 | in | yes | yes | no | answered | 0.553 | yes |
+| nico-06 | in | yes | yes | no | answered | 0.555 | yes |
+| nico-07 | in | yes | yes | no | answered | 0.672 | yes |
+| nico-08 | in | yes | yes | no | answered | 0.594 | yes |
+| nico-09 | out | — | — | yes | score_gate | 0.334 | yes |
+| nico-10 | out | — | — | yes | model_refusal | 0.473 | yes |
+| nico-11 | out | — | — | yes | model_refusal | 0.457 | yes |
+| nico-12 | out | — | — | yes | model_refusal | 0.504 | yes |
+
+hit@5 (section): **8/8** · citation support: **8/8** · out-of-scope refuse: **4/4** · rows passed: **12/12**
+
+Leak (`--leak`, same four contrast questions, both coaches):
+
+| id | slug | isolated | leaked chunks | missing trainer_id | pass |
+| --- | --- | --- | --- | --- | --- |
+| leak-vlad-01 | vlad | yes | 0 | 0 | yes |
+| leak-nico-01 | nico | yes | 0 | 0 | yes |
+| leak-vlad-02 | vlad | yes | 0 | 0 | yes |
+| leak-nico-02 | nico | yes | 0 | 0 | yes |
+| leak-vlad-04 | vlad | yes | 0 | 0 | yes |
+| leak-nico-04 | nico | yes | 0 | 0 | yes |
+| leak-vlad-05 | vlad | yes | 0 | 0 | yes |
+| leak-nico-05 | nico | yes | 0 | 0 | yes |
+
+isolation: **8/8** · one `chunks` collection + `trainer_id` filter
+
+**What eval changed (and did not):** Stage 3 tightened cite-or-refuse; **no reranker**. Stage 4 adds Nico gold plus isolation. hit@5 still keys off **section titles**, which is why Nico reuses Vlad’s headings. A first Nico pass missed Tracking (heading drowned in other “weigh” chunks) and answered nico-10 from a too-similar FAQ — seed wording was tightened; the filter itself was already 8/8.

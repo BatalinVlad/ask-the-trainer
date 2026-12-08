@@ -85,6 +85,8 @@ def search(
                 "id": pid,
                 "score": dense_scores.get(pid, 0.0),
                 "rrf_rank": len(chunks) + 1,
+                "trainer_id": payload.get("trainer_id", ""),
+                "trainer_slug": payload.get("trainer_slug", ""),
                 "doc_title": payload.get("doc_title", ""),
                 "filename": payload.get("filename", ""),
                 "heading_path": payload.get("heading_path", ""),
@@ -128,6 +130,8 @@ def list_chunks(*, trainer_id: UUID, doc_id: UUID | None = None) -> list[dict]:
             rows.append(
                 {
                     "id": str(point.id),
+                    "trainer_id": payload.get("trainer_id", ""),
+                    "trainer_slug": payload.get("trainer_slug", ""),
                     "doc_id": payload.get("doc_id", ""),
                     "doc_title": payload.get("doc_title", ""),
                     "filename": payload.get("filename", ""),
@@ -174,6 +178,8 @@ def search_style_examples(
             {
                 "id": str(point.id),
                 "score": score,
+                "trainer_id": payload.get("trainer_id", ""),
+                "trainer_slug": payload.get("trainer_slug", ""),
                 "question": payload.get("question", ""),
                 "answer": payload.get("answer", ""),
                 "example_index": payload.get("example_index", 0),

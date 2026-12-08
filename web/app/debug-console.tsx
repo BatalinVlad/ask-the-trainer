@@ -1,6 +1,6 @@
 "use client";
 
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useMemo, useState } from "react";
 
 type Health = {
   ok: boolean;
@@ -22,9 +22,11 @@ type Health = {
 };
 
 type Trainer = { id: string; slug: string; name: string };
+type Pack = { slug: string; name: string };
 
 type EvalQuestion = {
   id: string;
+  trainer_slug?: string;
   question: string;
   in_scope: boolean;
   expected_doc?: string;
@@ -37,6 +39,7 @@ type Citation = {
   heading_path: string;
   chunk_index: number;
   snippet: string;
+  trainer_slug?: string;
 };
 
 type TraceChunk = {
@@ -45,12 +48,15 @@ type TraceChunk = {
   doc_title?: string;
   filename?: string;
   text?: string;
+  trainer_id?: string;
+  trainer_slug?: string;
 };
 
 type StyleHit = {
   score?: number;
   question?: string;
   answer?: string;
+  trainer_slug?: string;
 };
 
 type AskResponse = {
@@ -65,6 +71,7 @@ type AskResponse = {
     refused?: boolean;
     reason?: string;
     chat_called?: boolean;
+    trainer_slug?: string;
     [key: string]: unknown;
   };
 };
@@ -75,6 +82,15 @@ type ChunkPreview = {
   heading_path: string;
   chunk_index: number;
   text: string;
+  trainer_slug?: string;
+};
+
+type ContrastHit = {
+  slug: string;
+  name: string;
+  answer: string;
+  heading?: string;
+  refused?: boolean;
 };
 
 function Pill({ ok, label, detail }: { ok: boolean; label: string; detail?: string }) {
@@ -105,6 +121,8 @@ export function DebugConsole() {
   const [health, setHealth] = useState<Health | null>(null);
   const [healthError, setHealthError] = useState<string | null>(null);
   const [trainers, setTrainers] = useState<Trainer[]>([]);
+  const [packs, setPacks] = useState<Pack[]>([]);
+  const [selectedSlug, setSelectedSlug] = useState("vlad");
   const [questions, setQuestions] = useState<EvalQuestion[]>([]);
   const [question, setQuestion] = useState("");
   const [busy, setBusy] = useState<string | null>(null);
@@ -112,6 +130,8 @@ export function DebugConsole() {
   const [askError, setAskError] = useState<string | null>(null);
   const [seedNote, setSeedNote] = useState<string | null>(null);
   const [chunks, setChunks] = useState<ChunkPreview[]>([]);
+  const [contrastQuestion, setContrastQuestion] = useState("");
+  const [contrastHits, setContrastHits] = useState<Record<string, ContrastHit>>({});
 
   const refresh = useCallback(async () => {
     try {
@@ -129,6 +149,12 @@ export function DebugConsole() {
       if (res.ok) setTrainers(await res.json());
     } catch {
       /* health error is enough */
+    }
+    try {
+      const res = await fetch("/api/packs");
+      if (res.ok) setPacks(await res.json());
+    } catch {
+      /* packs endpoint may lag on first boot */
     }
   }, []);
 
@@ -149,8 +175,24 @@ export function DebugConsole() {
     })();
   }, []);
 
-  const vlad = trainers.find((t) => t.slug === "vlad") ?? trainers[0];
-  const vladId = vlad?.id;
+  const picker = useMemo(() => {
+    // Seed packs only — pytest leftover trainers (Test, Ingest, …) stay out of the demo picker.
+    const list = packs.length
+      ? packs
+      : trainers.filter((t) => t.slug === "vlad" || t.slug === "nico");
+    return list.map((pack) => ({
+      slug: pack.slug,
+      name: pack.name,
+      id: trainers.find((t) => t.slug === pack.slug)?.id,
+    }));
+  }, [packs, trainers]);
+
+  const selected = picker.find((p) => p.slug === selectedSlug) ?? picker[0];
+  const selectedId = selected?.id;
+
+  const visibleQuestions = questions.filter(
+    (q) => !q.trainer_slug || q.trainer_slug === (selected?.slug ?? selectedSlug),
+  );
 
   const loadChunks = useCallback(async (trainerId: string) => {
     const res = await fetch(`/api/trainers/${trainerId}/chunks`);
@@ -159,27 +201,31 @@ export function DebugConsole() {
   }, []);
 
   useEffect(() => {
-    if (!vladId) return;
-    void loadChunks(vladId).catch(() => {
-      /* empty until ingest */
+    if (!selectedId) {
+      setChunks([]);
+      return;
+    }
+    void loadChunks(selectedId).catch(() => {
+      setChunks([]);
     });
-  }, [vladId, loadChunks]);
+  }, [selectedId, loadChunks]);
 
-  async function seedVlad() {
-    setBusy("seed");
+  async function ingestSlug(slug: string) {
+    setBusy(`seed-${slug}`);
     setAskError(null);
     try {
-      const res = await fetch("/api/seed", { method: "POST" });
+      const res = await fetch(`/api/seed/${slug}`, { method: "POST" });
       if (!res.ok) throw new Error(await readError(res));
       const body = await res.json();
       const count = body?.ingest?.chunk_count;
       const styles = body?.style_examples?.example_count;
       setSeedNote(
         typeof count === "number"
-          ? `Indexed ${count} chunks` +
+          ? `Indexed ${slug}: ${count} chunks` +
             (typeof styles === "number" ? ` and ${styles} style examples` : "")
-          : "Seeded Vlad",
+          : `Seeded ${slug}`,
       );
+      setSelectedSlug(slug);
       await refresh();
       if (body?.trainer?.id) await loadChunks(body.trainer.id);
     } catch (err) {
@@ -189,9 +235,9 @@ export function DebugConsole() {
     }
   }
 
-  async function askVlad() {
-    if (!vlad) {
-      setAskError("Seed Vlad first.");
+  async function askSelected() {
+    if (!selected?.id) {
+      setAskError(`Ingest ${selected?.slug ?? "this coach"} first.`);
       return;
     }
     const text = question.trim();
@@ -202,10 +248,25 @@ export function DebugConsole() {
       const res = await fetch("/api/ask", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ trainer_id: vlad.id, question: text }),
+        body: JSON.stringify({ trainer_id: selected.id, question: text }),
       });
       if (!res.ok) throw new Error(await readError(res));
-      setAskResult(await res.json());
+      const body = (await res.json()) as AskResponse;
+      setAskResult(body);
+      const heading = body.citations[0]?.heading_path ?? body.trace.chunks?.[0]?.heading_path;
+      const hit: ContrastHit = {
+        slug: selected.slug,
+        name: selected.name,
+        answer: body.answer,
+        heading,
+        refused: Boolean(body.trace.refused),
+      };
+      if (text !== contrastQuestion) {
+        setContrastQuestion(text);
+        setContrastHits({ [selected.slug]: hit });
+      } else {
+        setContrastHits((prev) => ({ ...prev, [selected.slug]: hit }));
+      }
     } catch (err) {
       setAskError(err instanceof Error ? err.message : "ask failed");
     } finally {
@@ -214,13 +275,18 @@ export function DebugConsole() {
   }
 
   const traceChunks = askResult?.trace.chunks ?? [];
+  const contrastList = Object.values(contrastHits);
+  const showContrast = contrastList.length >= 2 && question.trim() === contrastQuestion;
+  const collections = health?.qdrant.collections ?? [];
+  const oneChunksCollection =
+    collections.filter((name) => name === "chunks" || name.startsWith("chunks")).length <= 1;
 
   return (
     <div className="flex min-h-full flex-col">
       <header className="border-b border-line px-5 py-3">
         <div className="flex flex-wrap items-center justify-between gap-3">
           <div>
-            <h1 className="text-lg font-medium">Debug console — Vlad RAG + voice</h1>
+            <h1 className="text-lg font-medium">Debug console — isolation</h1>
           </div>
           <div className="flex flex-wrap gap-2">
             <Pill
@@ -232,6 +298,11 @@ export function DebugConsole() {
               ok={Boolean(health?.qdrant.ok)}
               label="Qdrant"
               detail={health?.qdrant.error ?? health?.qdrant.url}
+            />
+            <Pill
+              ok={oneChunksCollection && Boolean(health?.qdrant.ok)}
+              label={`collections: ${collections.join(", ") || "—"}`}
+              detail="One chunks collection. Isolation is a trainer_id filter, not a second DB."
             />
             <Pill
               ok={Boolean(health?.sqlite.ok)}
@@ -258,33 +329,58 @@ export function DebugConsole() {
         <p className="mt-2 font-mono text-xs text-muted">
           Stage: {health?.stage ?? "unknown"} · RAG wired:{" "}
           {health?.rag_wired ? "yes" : "no"} · score gate{" "}
-          {health?.score_threshold ?? "—"} · this panel is the trace, not a chat skin
+          {health?.score_threshold ?? "—"} · picker is fake auth · this panel is the
+          trace, not a chat skin
         </p>
       </header>
 
       <main className="grid flex-1 gap-4 p-4 lg:grid-cols-2">
         <section className="flex flex-col gap-3 rounded-lg border border-line bg-panel p-4">
-          <div className="flex items-center justify-between gap-2">
+          <div className="flex flex-wrap items-center justify-between gap-2">
             <h2 className="text-sm font-medium">Ask</h2>
             <button
               type="button"
-              onClick={() => void seedVlad()}
-              disabled={busy !== null}
+              onClick={() => selected && void ingestSlug(selected.slug)}
+              disabled={busy !== null || !selected}
               className="rounded border border-line px-2.5 py-1 font-mono text-xs text-accent hover:border-accent disabled:opacity-50"
             >
-              {busy === "seed"
+              {busy?.startsWith("seed-")
                 ? "Indexing…"
-                : vlad
-                  ? "Re-ingest Vlad"
-                  : "Seed + ingest Vlad"}
+                : selectedId
+                  ? `Re-ingest ${selected.slug}`
+                  : `Ingest ${selected?.slug ?? "pack"}`}
             </button>
+          </div>
+
+          <div className="flex flex-wrap gap-1.5">
+            {picker.map((pack) => (
+              <button
+                key={pack.slug}
+                type="button"
+                onClick={() => {
+                  setSelectedSlug(pack.slug);
+                  setAskResult(null);
+                }}
+                className={`rounded-full border px-2.5 py-1 font-mono text-[11px] ${
+                  pack.slug === selected?.slug
+                    ? "border-accent text-accent"
+                    : "border-line text-muted hover:border-accent"
+                }`}
+              >
+                {pack.name}
+                {pack.id ? "" : " · not ingested"}
+              </button>
+            ))}
           </div>
           {seedNote ? (
             <p className="font-mono text-[11px] text-ok">{seedNote}</p>
           ) : null}
+          <p className="font-mono text-[11px] text-warn">
+            trainer_id comes from this picker. That is not security.
+          </p>
 
           <div className="flex flex-wrap gap-1.5">
-            {questions.map((q) => (
+            {visibleQuestions.map((q) => (
               <button
                 key={q.id}
                 type="button"
@@ -313,18 +409,44 @@ export function DebugConsole() {
           <div className="flex items-center gap-2">
             <button
               type="button"
-              onClick={() => void askVlad()}
+              onClick={() => void askSelected()}
               disabled={busy !== null || !question.trim()}
               className="rounded bg-foreground px-3 py-1.5 text-sm font-medium text-background disabled:opacity-40"
             >
-              {busy === "ask" ? "Asking…" : "Ask"}
+              {busy === "ask" ? "Asking…" : `Ask ${selected?.name ?? ""}`}
             </button>
             {askError ? <p className="text-sm text-bad">{askError}</p> : null}
           </div>
 
+          {showContrast ? (
+            <div className="rounded border border-accent/40 bg-background p-3">
+              <p className="mb-2 font-mono text-[11px] uppercase tracking-wider text-accent">
+                Contrast · same question
+              </p>
+              <div className="grid gap-2 sm:grid-cols-2">
+                {contrastList.map((hit) => (
+                  <div key={hit.slug} className="rounded border border-line p-2">
+                    <p className="font-mono text-[11px] text-muted">
+                      {hit.name}
+                      {hit.refused ? " · refused" : ""}
+                      {hit.heading ? ` · ${hit.heading}` : ""}
+                    </p>
+                    <p className="mt-1 line-clamp-6 whitespace-pre-wrap text-xs">
+                      {hit.answer}
+                    </p>
+                  </div>
+                ))}
+              </div>
+            </div>
+          ) : (
+            <p className="font-mono text-[11px] text-muted">
+              Ask, switch coach, ask the same question — both answers stay here.
+            </p>
+          )}
+
           <div className="rounded border border-line bg-background p-3">
             <p className="mb-1 font-mono text-[11px] uppercase tracking-wider text-muted">
-              Answer
+              Answer · {selected?.name ?? "—"}
               {askResult?.trace.refused ? " · refused" : ""}
               {askResult?.trace.reason ? ` · ${askResult.trace.reason}` : ""}
             </p>
@@ -343,6 +465,7 @@ export function DebugConsole() {
                   <li key={`${c.doc_title}-${c.chunk_index}-${i}`}>
                     <details>
                       <summary className="cursor-pointer font-mono text-xs text-accent">
+                        {c.trainer_slug ? `${c.trainer_slug} · ` : ""}
                         {c.doc_title} — {c.heading_path}
                       </summary>
                       <p className="mt-1 whitespace-pre-wrap text-xs text-muted">
@@ -370,8 +493,8 @@ export function DebugConsole() {
               </p>
               {traceChunks.map((chunk, i) => (
                 <p key={`${chunk.heading_path}-${i}`} className="font-mono text-[11px] text-muted">
-                  rrf {i + 1} · dense {(chunk.score ?? 0).toFixed(3)} · {chunk.filename ?? "?"} ·{" "}
-                  {chunk.heading_path}
+                  rrf {i + 1} · dense {(chunk.score ?? 0).toFixed(3)} ·{" "}
+                  {chunk.trainer_slug ?? "?"} · {chunk.filename ?? "?"} · {chunk.heading_path}
                 </p>
               ))}
             </div>
@@ -383,7 +506,8 @@ export function DebugConsole() {
               </p>
               {(askResult?.trace.style_examples ?? []).map((ex, i) => (
                 <p key={`${ex.question}-${i}`} className="font-mono text-[11px] text-muted">
-                  {(ex.score ?? 0).toFixed(3)} · Q: {ex.question}
+                  {(ex.score ?? 0).toFixed(3)} · {ex.trainer_slug ?? selected?.slug} · Q:{" "}
+                  {ex.question}
                 </p>
               ))}
             </div>
@@ -401,7 +525,9 @@ export function DebugConsole() {
                 : JSON.stringify(health, null, 2)}
           </pre>
 
-          <h2 className="pt-1 text-sm font-medium">Chunk preview ({chunks.length})</h2>
+          <h2 className="pt-1 text-sm font-medium">
+            Chunk preview ({chunks.length}) · {selected?.slug ?? "—"}
+          </h2>
           <div className="max-h-72 overflow-auto rounded border border-line bg-background p-2">
             {chunks.length ? (
               <ul className="space-y-2">
@@ -416,7 +542,7 @@ export function DebugConsole() {
               </ul>
             ) : (
               <p className="p-2 text-xs text-muted">
-                Empty until you click Seed + ingest Vlad.
+                Empty until you ingest {selected?.slug ?? "this coach"}.
               </p>
             )}
           </div>

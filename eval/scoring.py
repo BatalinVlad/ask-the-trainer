@@ -64,6 +64,50 @@ def citation_supports(
     return False
 
 
+def _owner(row: dict) -> str:
+    return str(row.get("trainer_id") or "").strip()
+
+
+def isolation_ok(
+    body: dict,
+    asked_trainer_id: str,
+    other_trainer_ids: list[str] | tuple[str, ...] = (),
+) -> dict:
+    """Fail if any retrieved chunk, citation, or style hit belongs to another coach."""
+    asked = str(asked_trainer_id)
+    others = {str(x) for x in other_trainer_ids if x}
+    trace = body.get("trace") or {}
+    chunks = trace.get("chunks") or []
+    citations = body.get("citations") or []
+    styles = trace.get("style_examples") or []
+
+    def leaked(rows: list[dict]) -> list[dict]:
+        bad = []
+        for row in rows:
+            owner = _owner(row)
+            if owner and owner != asked:
+                bad.append(row)
+            elif owner and others and owner in others:
+                bad.append(row)
+        return bad
+
+    def missing(rows: list[dict]) -> list[dict]:
+        return [row for row in rows if not _owner(row)]
+
+    leaked_chunks = leaked(chunks)
+    leaked_cites = leaked(citations)
+    leaked_styles = leaked(styles)
+    missing_ids = missing(chunks)
+    passed = not leaked_chunks and not leaked_cites and not leaked_styles and not missing_ids
+    return {
+        "pass": passed,
+        "leaked_chunks": len(leaked_chunks),
+        "leaked_citations": len(leaked_cites),
+        "leaked_style": len(leaked_styles),
+        "missing_trainer_id": len(missing_ids),
+    }
+
+
 def score_row(gold: dict, body: dict) -> dict:
     trace = body.get("trace") or {}
     chunks = trace.get("chunks") or []
@@ -149,6 +193,27 @@ def markdown_table(rows: list[dict], summary: dict) -> str:
     )
     if summary["failed_ids"]:
         lines.append("failed: " + ", ".join(summary["failed_ids"]))
+    return "\n".join(lines)
+
+
+def markdown_leak_table(rows: list[dict]) -> str:
+    lines = [
+        "| id | slug | isolated | leaked chunks | missing trainer_id | pass |",
+        "| --- | --- | --- | --- | --- | --- |",
+    ]
+    for row in rows:
+        isolated = "yes" if row.get("pass") else "no"
+        passed = "yes" if row.get("pass") else "no"
+        lines.append(
+            f"| {row.get('id')} | {row.get('trainer_slug') or '—'} | {isolated} | "
+            f"{row.get('leaked_chunks', 0)} | {row.get('missing_trainer_id', 0)} | {passed} |"
+        )
+    passed_n = sum(1 for r in rows if r.get("pass"))
+    lines.append("")
+    lines.append(f"isolation: **{passed_n}/{len(rows)}** · one `chunks` collection + `trainer_id` filter")
+    failed = [r["id"] for r in rows if not r.get("pass")]
+    if failed:
+        lines.append("failed: " + ", ".join(failed))
     return "\n".join(lines)
 
 
