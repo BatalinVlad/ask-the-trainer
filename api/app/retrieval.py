@@ -13,6 +13,7 @@ from app.qdrant_store import (
     COLLECTION,
     DENSE_NAME,
     SPARSE_NAME,
+    STYLE_COLLECTION,
     ensure_collection,
     get_client,
     trainer_filter,
@@ -29,7 +30,13 @@ class SearchResult:
     max_score: float
 
 
-def search(*, trainer_id: UUID, question: str, top_k: int | None = None) -> SearchResult:
+def search(
+    *,
+    trainer_id: UUID,
+    question: str,
+    top_k: int | None = None,
+    query_dense: list[float] | None = None,
+) -> SearchResult:
     if trainer_id is None:
         raise ValueError("trainer_id is required")
     settings = get_settings()
@@ -37,7 +44,7 @@ def search(*, trainer_id: UUID, question: str, top_k: int | None = None) -> Sear
     ensure_collection()
     client = get_client()
     filt = trainer_filter(trainer_id)
-    dense = embed_query(question)
+    dense = query_dense if query_dense is not None else embed_query(question)
     sparse = text_to_sparse(question)
 
     dense_hits = client.query_points(
@@ -62,6 +69,7 @@ def search(*, trainer_id: UUID, question: str, top_k: int | None = None) -> Sear
 
     dense_scores = {str(p.id): float(p.score) for p in dense_hits}
     fused_ids = _rrf([dense_hits, sparse_hits] if sparse_hits else [dense_hits])
+    # Gate on the best dense cosine in the prefetch. RRF only orders the prompt.
     max_score = max(dense_scores.values()) if dense_scores else 0.0
 
     by_id = {str(p.id): p for p in dense_hits}
@@ -85,8 +93,6 @@ def search(*, trainer_id: UUID, question: str, top_k: int | None = None) -> Sear
                 "doc_id": payload.get("doc_id", ""),
             }
         )
-    if chunks:
-        max_score = max(c["score"] for c in chunks)
     return SearchResult(chunks=chunks, max_score=max_score)
 
 
@@ -133,6 +139,46 @@ def list_chunks(*, trainer_id: UUID, doc_id: UUID | None = None) -> list[dict]:
         if offset is None:
             break
     rows.sort(key=lambda r: (r["filename"], r["chunk_index"]))
+    return rows
+
+
+def search_style_examples(
+    *,
+    trainer_id: UUID,
+    question: str,
+    top_k: int | None = None,
+    query_dense: list[float] | None = None,
+) -> list[dict]:
+    if trainer_id is None:
+        raise ValueError("trainer_id is required")
+    settings = get_settings()
+    limit = top_k or settings.style_top_k
+    ensure_collection()
+    dense = query_dense if query_dense is not None else embed_query(question)
+    hits = get_client().query_points(
+        collection_name=STYLE_COLLECTION,
+        query=dense,
+        using=DENSE_NAME,
+        query_filter=trainer_filter(trainer_id),
+        limit=limit,
+        with_payload=True,
+    ).points
+    floor = settings.score_threshold
+    rows: list[dict] = []
+    for point in hits:
+        score = float(point.score)
+        if score < floor:
+            continue
+        payload = point.payload or {}
+        rows.append(
+            {
+                "id": str(point.id),
+                "score": score,
+                "question": payload.get("question", ""),
+                "answer": payload.get("answer", ""),
+                "example_index": payload.get("example_index", 0),
+            }
+        )
     return rows
 
 

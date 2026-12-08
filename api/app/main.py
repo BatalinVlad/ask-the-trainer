@@ -11,11 +11,11 @@ from sqlmodel import Session, select
 
 from app import ingest, prompting, retrieval
 from app.config import get_settings
-from app.db import StyleCard, Trainer, get_session, init_db
-from app.llm import REFUSAL, chat_complete
-from app.qdrant_store import ensure_collection, points_count
+from app.db import Document, StyleCard, StyleExample, Trainer, get_session, init_db
+from app.llm import REFUSAL, chat_complete, embed_query
+from app.qdrant_store import STYLE_COLLECTION, ensure_collection, points_count
 
-STAGE = "vlad-rag"
+STAGE = "voice-admin"
 
 
 @asynccontextmanager
@@ -28,7 +28,7 @@ async def lifespan(_app: FastAPI):
     yield
 
 
-app = FastAPI(title="Ask the Trainer", version="0.2.0", lifespan=lifespan)
+app = FastAPI(title="Ask the Trainer", version="0.3.0", lifespan=lifespan)
 app.add_middleware(
     CORSMiddleware,
     allow_origins=[o.strip() for o in get_settings().cors_origins.split(",") if o.strip()],
@@ -45,6 +45,11 @@ class AskBody(BaseModel):
 class TrainerCreate(BaseModel):
     name: str
     slug: str
+
+
+class ExampleBody(BaseModel):
+    question: str = Field(min_length=1)
+    answer: str = Field(min_length=1)
 
 
 def _qdrant_status() -> dict:
@@ -64,10 +69,18 @@ def _qdrant_status() -> dict:
             "url": url,
             "collections": collections,
             "points": points_count() if ready.status_code == 200 else 0,
+            "style_points": points_count(STYLE_COLLECTION) if ready.status_code == 200 else 0,
             "error": None if ready.status_code == 200 else ready.text,
         }
     except Exception as exc:
-        return {"ok": False, "url": url, "collections": [], "points": 0, "error": str(exc)}
+        return {
+            "ok": False,
+            "url": url,
+            "collections": [],
+            "points": 0,
+            "style_points": 0,
+            "error": str(exc),
+        }
 
 
 def _require_openai() -> None:
@@ -85,12 +98,27 @@ def _trainer_or_404(session: Session, trainer_id: UUID) -> Trainer:
     return trainer
 
 
+def _style_card_payload(card: StyleCard | None) -> dict | None:
+    if card is None:
+        return None
+    return {
+        "tone": card.tone,
+        "typical_answer_length": card.typical_answer_length,
+        "bluntness": card.bluntness,
+        "signature_rules": card.signature_rules or [],
+        "phrases": card.phrases or [],
+    }
+
+
+def _empty_style_trace() -> list:
+    return []
+
+
 @app.get("/health")
 def health():
     qdrant = _qdrant_status()
     settings = get_settings()
     sqlite_path = Path(settings.sqlite_path)
-    indexed = qdrant.get("points", 0)
     return {
         "ok": qdrant["ok"],
         "stage": STAGE,
@@ -99,7 +127,8 @@ def health():
         "api": "ok",
         "qdrant": qdrant,
         "openai_key_set": bool(settings.openai_api_key),
-        "indexed_points": indexed,
+        "indexed_points": qdrant.get("points", 0),
+        "style_points": qdrant.get("style_points", 0),
         "sqlite": {
             "ok": True,
             "path": str(sqlite_path),
@@ -129,9 +158,19 @@ def create_trainer(body: TrainerCreate, session: Session = Depends(get_session))
     return {"id": trainer.id, "slug": trainer.slug, "name": trainer.name}
 
 
+@app.get("/trainers/{trainer_id}/style-card")
+def get_style_card(trainer_id: UUID, session: Session = Depends(get_session)):
+    trainer = _trainer_or_404(session, trainer_id)
+    card = session.exec(select(StyleCard).where(StyleCard.trainer_id == trainer.id)).first()
+    payload = _style_card_payload(card)
+    if payload is None:
+        raise HTTPException(status_code=404, detail="style card not found")
+    return payload
+
+
 @app.post("/seed")
 def seed_vlad(session: Session = Depends(get_session)):
-    """Upsert synthetic Vlad, load style card, chunk/embed docs into Qdrant."""
+    """Upsert synthetic Vlad, docs, style card, and style Q&A embeddings."""
     trainer = session.exec(select(Trainer).where(Trainer.slug == "vlad")).first()
     created = False
     if trainer is None:
@@ -158,15 +197,17 @@ def seed_vlad(session: Session = Depends(get_session)):
     docs_dir = Path(get_settings().data_dir) / "trainers" / "vlad" / "docs"
     doc_files = sorted(p.name for p in docs_dir.glob("*.md")) if docs_dir.exists() else []
     ingest_result = None
+    style_result = None
     if get_settings().openai_api_key:
         try:
             ingest_result = ingest.ingest_vlad_docs(session, trainer)
+            style_result = ingest.ingest_vlad_style_examples(session, trainer)
         except Exception as exc:
             raise HTTPException(status_code=502, detail=f"ingest failed: {exc}") from exc
     else:
         raise HTTPException(
             status_code=503,
-            detail="OPENAI_API_KEY is missing. Seed needs embeddings for Stage 1.",
+            detail="OPENAI_API_KEY is missing. Seed needs embeddings.",
         )
 
     return {
@@ -175,7 +216,24 @@ def seed_vlad(session: Session = Depends(get_session)):
         "style_card_loaded": card_path.exists(),
         "doc_files": doc_files,
         "ingest": ingest_result,
+        "style_examples": style_result,
+        "auth_note": "trainer_id comes from the client picker. This is not security.",
     }
+
+
+@app.get("/trainers/{trainer_id}/documents")
+def list_documents(trainer_id: UUID, session: Session = Depends(get_session)):
+    trainer = _trainer_or_404(session, trainer_id)
+    docs = session.exec(select(Document).where(Document.trainer_id == trainer.id)).all()
+    return [
+        {
+            "id": d.id,
+            "title": d.title,
+            "filename": d.filename,
+            "created_at": d.created_at,
+        }
+        for d in docs
+    ]
 
 
 @app.post("/trainers/{trainer_id}/documents")
@@ -196,6 +254,21 @@ async def upload_document(
         raise HTTPException(status_code=502, detail=f"ingest failed: {exc}") from exc
 
 
+@app.delete("/trainers/{trainer_id}/documents/{doc_id}")
+def delete_document(
+    trainer_id: UUID,
+    doc_id: UUID,
+    session: Session = Depends(get_session),
+):
+    trainer = _trainer_or_404(session, trainer_id)
+    try:
+        return ingest.delete_document(session, trainer, doc_id)
+    except KeyError:
+        raise HTTPException(status_code=404, detail="document not found") from None
+    except Exception as exc:
+        raise HTTPException(status_code=502, detail=f"delete failed: {exc}") from exc
+
+
 @app.get("/trainers/{trainer_id}/chunks")
 def trainer_chunks(
     trainer_id: UUID,
@@ -207,6 +280,35 @@ def trainer_chunks(
         return retrieval.list_chunks(trainer_id=trainer_id, doc_id=doc_id)
     except Exception as exc:
         raise HTTPException(status_code=502, detail=f"qdrant read failed: {exc}") from exc
+
+
+@app.get("/trainers/{trainer_id}/examples")
+def list_examples(trainer_id: UUID, session: Session = Depends(get_session)):
+    trainer = _trainer_or_404(session, trainer_id)
+    rows = session.exec(select(StyleExample).where(StyleExample.trainer_id == trainer.id)).all()
+    return [
+        {"id": r.id, "question": r.question, "answer": r.answer}
+        for r in rows
+    ]
+
+
+@app.post("/trainers/{trainer_id}/examples")
+def add_example(
+    trainer_id: UUID,
+    body: ExampleBody,
+    session: Session = Depends(get_session),
+):
+    _require_openai()
+    trainer = _trainer_or_404(session, trainer_id)
+    try:
+        return ingest.ingest_style_examples(
+            session,
+            trainer,
+            [{"question": body.question, "answer": body.answer}],
+            replace=False,
+        )
+    except Exception as exc:
+        raise HTTPException(status_code=502, detail=f"example ingest failed: {exc}") from exc
 
 
 @app.get("/eval/questions")
@@ -228,7 +330,12 @@ def ask(body: AskBody, session: Session = Depends(get_session)):
     trainer = _trainer_or_404(session, body.trainer_id)
     settings = get_settings()
     try:
-        result = retrieval.search(trainer_id=trainer.id, question=body.question)
+        query_dense = embed_query(body.question)
+        result = retrieval.search(
+            trainer_id=trainer.id,
+            question=body.question,
+            query_dense=query_dense,
+        )
     except Exception as exc:
         raise HTTPException(status_code=502, detail=f"retrieval failed: {exc}") from exc
 
@@ -238,36 +345,68 @@ def ask(body: AskBody, session: Session = Depends(get_session)):
             "citations": [],
             "trace": {
                 "chunks": result.chunks,
-                "style_examples": [],
+                "style_examples": _empty_style_trace(),
                 "max_score": result.max_score,
+                "dense_max": result.max_score,
                 "threshold": settings.score_threshold,
                 "refused": True,
                 "reason": "score_gate" if result.chunks else "no_hits",
                 "question": body.question,
                 "trainer_slug": trainer.slug,
+                "trainer_name": trainer.name,
                 "chat_called": False,
             },
         }
 
-    messages = prompting.build_messages(body.question, result.chunks)
+    style_examples: list[dict] = []
+    style_error: str | None = None
+    try:
+        style_examples = retrieval.search_style_examples(
+            trainer_id=trainer.id,
+            question=body.question,
+            query_dense=query_dense,
+        )
+    except Exception as exc:
+        style_examples = []
+        style_error = str(exc)
+
+    card = session.exec(select(StyleCard).where(StyleCard.trainer_id == trainer.id)).first()
+    messages = prompting.build_messages(
+        body.question,
+        result.chunks,
+        trainer_name=trainer.name,
+        style_card=_style_card_payload(card),
+        style_examples=style_examples,
+    )
     try:
         answer = chat_complete(messages)
     except Exception as exc:
         raise HTTPException(status_code=502, detail=f"chat failed: {exc}") from exc
 
     refused = answer.strip() == REFUSAL
+    citations = prompting.citations_from_answer(answer, result.chunks)
+    if refused:
+        reason = "model_refusal"
+    elif not citations:
+        reason = "uncited"
+    else:
+        reason = "answered"
     return {
         "answer": answer,
-        "citations": prompting.citations_from_answer(answer, result.chunks),
+        "citations": citations,
         "trace": {
             "chunks": result.chunks,
-            "style_examples": [],
+            "style_examples": style_examples,
             "max_score": result.max_score,
+            "dense_max": result.max_score,
             "threshold": settings.score_threshold,
             "refused": refused,
-            "reason": "model_refusal" if refused else "answered",
+            "reason": reason,
             "question": body.question,
             "trainer_slug": trainer.slug,
+            "trainer_name": trainer.name,
             "chat_called": True,
+            "voice_walled": True,
+            "style_error": style_error,
         },
     }

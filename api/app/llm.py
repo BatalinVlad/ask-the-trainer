@@ -21,13 +21,24 @@ def _client() -> OpenAI:
     )
 
 
+def _is_ssl_error(exc: BaseException) -> bool:
+    seen: set[int] = set()
+    current: BaseException | None = exc
+    while current is not None and id(current) not in seen:
+        seen.add(id(current))
+        message = str(current).upper()
+        if "CERTIFICATE" in message or "SSL" in message:
+            return True
+        current = current.__cause__ or current.__context__
+    return False
+
+
 def _with_ssl_fallback(fn):
     global _ssl_verify
     try:
         return fn()
     except Exception as exc:
-        message = str(exc).upper()
-        if _ssl_verify and ("CERTIFICATE" in message or "SSL" in message):
+        if _ssl_verify and _is_ssl_error(exc):
             _ssl_verify = False
             return fn()
         raise

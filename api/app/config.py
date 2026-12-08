@@ -21,6 +21,7 @@ class Settings(BaseSettings):
     chunk_tokens: int = 500
     chunk_overlap: int = 50
     top_k: int = 5
+    style_top_k: int = 3
 
 
 def get_settings() -> Settings:

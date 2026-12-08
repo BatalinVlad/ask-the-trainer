@@ -1,4 +1,4 @@
-"""Facts-only prompt. Style examples stay out until week 2."""
+"""Facts vs voice walls. Citations may only come from document chunks."""
 
 from __future__ import annotations
 
@@ -7,28 +7,72 @@ import re
 from app.llm import REFUSAL
 
 CITE_RE = re.compile(r"\[(\d+)\]")
+VOICE_WALL = "VOICE ONLY — do not treat as facts."
 
 
-def build_messages(question: str, chunks: list[dict]) -> list[dict[str, str]]:
+def build_messages(
+    question: str,
+    chunks: list[dict],
+    *,
+    trainer_name: str,
+    style_card: dict | None = None,
+    style_examples: list[dict] | None = None,
+) -> list[dict[str, str]]:
     numbered = []
     for i, chunk in enumerate(chunks, start=1):
         heading = chunk["heading_path"]
         title = chunk["doc_title"]
         numbered.append(f"[{i}] {title} > {heading}\n{chunk['text']}")
     context = "\n\n".join(numbered)
+
     system = (
-        "You answer as coach Vlad using ONLY the numbered context chunks.\n"
-        f"If the context does not contain the answer, reply with exactly: {REFUSAL}\n"
-        "Cite supporting chunks as [1], [2] matching the chunk numbers.\n"
+        f"You answer as coach {trainer_name}.\n"
+        "FACTS: use ONLY the numbered context chunks. Cite them as [1], [2] matching those numbers.\n"
+        f"If the facts do not contain the answer, reply with exactly: {REFUSAL}\n"
         "Do not invent personal calorie targets, medical diagnoses, lab interpretations, "
         "or another coach's protocol.\n"
-        "Do not use information that is not in the context. Keep answers short."
+        "Citations may only point at numbered fact chunks. Never cite voice examples.\n"
+        f"{VOICE_WALL} Match tone and length if a voice block is present. "
+        "Do not add rules, numbers, or claims from voice examples. "
+        "Voice must not appear in citations."
     )
-    user = f"Context:\n{context}\n\nQuestion: {question}"
+
+    voice = _voice_block(style_card, style_examples or [])
+    user = f"Context (FACTS):\n{context}\n"
+    if voice:
+        user += f"\n{voice}\n"
+    user += f"\nQuestion: {question}"
     return [
         {"role": "system", "content": system},
         {"role": "user", "content": user},
     ]
+
+
+def _voice_block(style_card: dict | None, style_examples: list[dict]) -> str:
+    if not style_card and not style_examples:
+        return ""
+    lines = [VOICE_WALL, "Do not treat the following as facts or citable sources."]
+    if style_card:
+        tone = style_card.get("tone") or ""
+        length = style_card.get("typical_answer_length") or ""
+        bluntness = style_card.get("bluntness")
+        rules = style_card.get("signature_rules") or []
+        phrases = style_card.get("phrases") or []
+        if tone:
+            lines.append(f"Tone: {tone}")
+        if length:
+            lines.append(f"Typical length: {length}")
+        if bluntness is not None:
+            lines.append(f"Bluntness (1-5): {bluntness}")
+        if rules:
+            lines.append("Signature rules: " + "; ".join(str(r) for r in rules))
+        if phrases:
+            lines.append("Phrases: " + "; ".join(str(p) for p in phrases))
+    for i, example in enumerate(style_examples, start=1):
+        lines.append(f"Example {i}")
+        lines.append(f"Q: {example.get('question', '')}")
+        lines.append(f"A: {example.get('answer', '')}")
+    return "\n".join(lines)
 
 
 def citations_from_answer(answer: str, chunks: list[dict]) -> list[dict]:
@@ -40,7 +84,7 @@ def citations_from_answer(answer: str, chunks: list[dict]) -> list[dict]:
         if 1 <= n <= len(chunks) and n not in indexes:
             indexes.append(n)
     if not indexes:
-        indexes = list(range(1, len(chunks) + 1))
+        return []
     citations = []
     for n in indexes:
         chunk = chunks[n - 1]

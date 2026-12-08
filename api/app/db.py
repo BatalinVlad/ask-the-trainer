@@ -25,6 +25,16 @@ class Document(SQLModel, table=True):
     title: str
     filename: str
     text: str = ""
+    content_hash: str | None = None
+    index_status: str | None = None
+    created_at: datetime = Field(default_factory=utcnow)
+
+
+class StyleExample(SQLModel, table=True):
+    id: UUID = Field(default_factory=uuid4, primary_key=True)
+    trainer_id: UUID = Field(foreign_key="trainer.id", index=True)
+    question: str
+    answer: str
     created_at: datetime = Field(default_factory=utcnow)
 
 
@@ -53,9 +63,16 @@ def init_db() -> None:
         cols = {row[1] for row in conn.execute(text("PRAGMA table_info(document)"))}
         if "text" not in cols:
             conn.execute(text("ALTER TABLE document ADD COLUMN text TEXT DEFAULT ''"))
-            conn.commit()
+        if "content_hash" not in cols:
+            conn.execute(text("ALTER TABLE document ADD COLUMN content_hash TEXT"))
+        if "index_status" not in cols:
+            conn.execute(text("ALTER TABLE document ADD COLUMN index_status TEXT"))
+        conn.commit()
 
 
 def get_session():
     with Session(engine) as session:
         yield session
+
+
+init_db()

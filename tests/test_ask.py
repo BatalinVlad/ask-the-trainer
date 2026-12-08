@@ -6,6 +6,7 @@ from fastapi.testclient import TestClient
 from app.config import Settings
 from app.llm import REFUSAL
 from app.main import app
+from app.prompting import VOICE_WALL
 from app.retrieval import SearchResult
 
 client = TestClient(app)
@@ -22,6 +23,16 @@ CHUNK = {
     "doc_id": "doc-1",
 }
 
+STYLE = {
+    "id": "s1",
+    "score": 0.81,
+    "question": "Can I do fasted squats to burn more fat?",
+    "answer": "No. No fasted lifting. Eat something with protein first.",
+    "example_index": 9,
+}
+
+DENSE = [0.01] * 8
+
 
 def _settings() -> Settings:
     return Settings(openai_api_key="sk-test", score_threshold=0.42)
@@ -34,11 +45,13 @@ def _trainer() -> dict:
     return res.json()
 
 
-def test_low_score_does_not_call_chat():
+def test_low_score_does_not_call_chat_or_style():
     trainer = _trainer()
     with (
         patch("app.main.get_settings", _settings),
+        patch("app.main.embed_query", return_value=DENSE),
         patch("app.retrieval.search") as mock_search,
+        patch("app.retrieval.search_style_examples") as mock_style,
         patch("app.main.chat_complete") as mock_chat,
     ):
         mock_search.return_value = SearchResult(
@@ -55,16 +68,20 @@ def test_low_score_does_not_call_chat():
     assert body["trace"]["refused"] is True
     assert body["trace"]["reason"] == "score_gate"
     assert body["trace"]["chat_called"] is False
+    assert body["trace"]["style_examples"] == []
     mock_chat.assert_not_called()
+    mock_style.assert_not_called()
     mock_search.assert_called_once()
     assert str(mock_search.call_args.kwargs["trainer_id"]) == trainer["id"]
 
 
-def test_in_scope_calls_chat_and_cites():
+def test_in_scope_calls_chat_with_voice_wall_and_doc_citations():
     trainer = _trainer()
     with (
         patch("app.main.get_settings", _settings),
+        patch("app.main.embed_query", return_value=DENSE),
         patch("app.retrieval.search") as mock_search,
+        patch("app.retrieval.search_style_examples", return_value=[STYLE]) as mock_style,
         patch("app.main.chat_complete") as mock_chat,
     ):
         mock_search.return_value = SearchResult(chunks=[CHUNK], max_score=0.72)
@@ -77,5 +94,38 @@ def test_in_scope_calls_chat_and_cites():
     body = res.json()
     assert body["trace"]["refused"] is False
     assert body["trace"]["chat_called"] is True
+    assert body["trace"]["voice_walled"] is True
+    assert body["trace"]["style_examples"][0]["question"] == STYLE["question"]
     assert body["citations"][0]["heading_path"].endswith("Fasted cardio")
+    assert all("question" not in c and "answer" not in c for c in body["citations"])
     mock_chat.assert_called_once()
+    mock_style.assert_called_once()
+    messages = mock_chat.call_args.args[0]
+    blob = "\n".join(m["content"] for m in messages)
+    assert VOICE_WALL in blob
+    assert STYLE["answer"] in blob
+    assert f"coach {trainer['name']}" in blob
+
+
+def test_answer_without_markers_is_uncited():
+    trainer = _trainer()
+    with (
+        patch("app.main.get_settings", _settings),
+        patch("app.main.embed_query", return_value=DENSE),
+        patch("app.retrieval.search") as mock_search,
+        patch("app.retrieval.search_style_examples", return_value=[]),
+        patch("app.main.chat_complete") as mock_chat,
+    ):
+        mock_search.return_value = SearchResult(chunks=[CHUNK], max_score=0.72)
+        mock_chat.return_value = "Fasted cardio is not required."
+        res = client.post(
+            "/ask",
+            json={"trainer_id": trainer["id"], "question": "Is fasted cardio good?"},
+        )
+    assert res.status_code == 200, res.text
+    body = res.json()
+    assert body["citations"] == []
+    assert body["trace"]["reason"] == "uncited"
+    assert body["trace"]["refused"] is False
+    assert body["trace"]["chat_called"] is True
+    assert body["answer"] == "Fasted cardio is not required."

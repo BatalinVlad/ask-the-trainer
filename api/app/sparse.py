@@ -1,9 +1,14 @@
-"""Hashed bag-of-words sparse vectors for hybrid search."""
+"""Hashed term-frequency sparse vectors for hybrid search.
+
+Qdrant applies inverse document frequency at query time (Modifier.IDF on the
+chunks collection). Values stored here are raw term counts, which is the term
+frequency that modifier expects. A token that appears in every chunk is then
+down-weighted; a token that appears in one section is not.
+"""
 
 from __future__ import annotations
 
 import hashlib
-import math
 import re
 
 from qdrant_client.http import models as qmodels
@@ -25,5 +30,5 @@ def text_to_sparse(text: str) -> qmodels.SparseVector | None:
     if not counts:
         return None
     indices = sorted(counts)
-    values = [1.0 + math.log(counts[i]) for i in indices]
+    values = [counts[i] for i in indices]
     return qmodels.SparseVector(indices=indices, values=values)

@@ -8,6 +8,7 @@ type Health = {
   rag_wired: boolean;
   score_threshold?: number;
   indexed_points?: number;
+  style_points?: number;
   api: string;
   openai_key_set: boolean;
   qdrant: {
@@ -46,12 +47,20 @@ type TraceChunk = {
   text?: string;
 };
 
+type StyleHit = {
+  score?: number;
+  question?: string;
+  answer?: string;
+};
+
 type AskResponse = {
   answer: string;
   citations: Citation[];
   trace: {
     chunks?: TraceChunk[];
+    style_examples?: StyleHit[];
     max_score?: number;
+    dense_max?: number;
     threshold?: number;
     refused?: boolean;
     reason?: string;
@@ -164,9 +173,11 @@ export function DebugConsole() {
       if (!res.ok) throw new Error(await readError(res));
       const body = await res.json();
       const count = body?.ingest?.chunk_count;
+      const styles = body?.style_examples?.example_count;
       setSeedNote(
         typeof count === "number"
-          ? `Indexed ${count} chunks from ${body.ingest.documents.length} docs`
+          ? `Indexed ${count} chunks` +
+            (typeof styles === "number" ? ` and ${styles} style examples` : "")
           : "Seeded Vlad",
       );
       await refresh();
@@ -209,10 +220,7 @@ export function DebugConsole() {
       <header className="border-b border-line px-5 py-3">
         <div className="flex flex-wrap items-center justify-between gap-3">
           <div>
-            <p className="font-mono text-[11px] uppercase tracking-widest text-muted">
-              Ask the Trainer
-            </p>
-            <h1 className="text-lg font-medium">Debug console — Vlad RAG</h1>
+            <h1 className="text-lg font-medium">Debug console — Vlad RAG + voice</h1>
           </div>
           <div className="flex flex-wrap gap-2">
             <Pill
@@ -239,6 +247,11 @@ export function DebugConsole() {
               ok={(health?.indexed_points ?? 0) > 0}
               label={`${health?.indexed_points ?? 0} chunks`}
               detail="Qdrant points in collection chunks"
+            />
+            <Pill
+              ok={(health?.style_points ?? 0) > 0}
+              label={`${health?.style_points ?? 0} style`}
+              detail="Qdrant points in collection style_examples"
             />
           </div>
         </div>
@@ -340,7 +353,9 @@ export function DebugConsole() {
                 ))}
               </ul>
             ) : (
-              <p className="text-xs text-muted">None. Score-gated refusals stay empty.</p>
+              <p className="text-xs text-muted">
+                None. Refusals and answers with no [n] stay empty — the trace still lists retrieved chunks.
+              </p>
             )}
           </div>
         </section>
@@ -349,13 +364,34 @@ export function DebugConsole() {
           <h2 className="text-sm font-medium">Trace</h2>
           {traceChunks.length ? (
             <div className="space-y-1 rounded border border-line bg-background p-2">
+              <p className="font-mono text-[11px] uppercase tracking-wider text-muted">
+                Gate dense_max {(askResult?.trace.dense_max ?? askResult?.trace.max_score ?? 0).toFixed(3)}{" "}
+                / {askResult?.trace.threshold ?? "—"} · RRF order below
+              </p>
               {traceChunks.map((chunk, i) => (
                 <p key={`${chunk.heading_path}-${i}`} className="font-mono text-[11px] text-muted">
-                  {(chunk.score ?? 0).toFixed(3)} · {chunk.filename ?? "?"} ·{" "}
+                  rrf {i + 1} · dense {(chunk.score ?? 0).toFixed(3)} · {chunk.filename ?? "?"} ·{" "}
                   {chunk.heading_path}
                 </p>
               ))}
             </div>
+          ) : null}
+          {(askResult?.trace.style_examples ?? []).length ? (
+            <div className="space-y-2 rounded border border-line bg-background p-2">
+              <p className="font-mono text-[11px] uppercase tracking-wider text-muted">
+                Style examples above the score floor (voice only — not citations)
+              </p>
+              {(askResult?.trace.style_examples ?? []).map((ex, i) => (
+                <p key={`${ex.question}-${i}`} className="font-mono text-[11px] text-muted">
+                  {(ex.score ?? 0).toFixed(3)} · Q: {ex.question}
+                </p>
+              ))}
+            </div>
+          ) : null}
+          {typeof askResult?.trace.style_error === "string" && askResult.trace.style_error ? (
+            <p className="font-mono text-[11px] text-bad">
+              Style search failed: {askResult.trace.style_error}
+            </p>
           ) : null}
           <pre className="max-h-64 overflow-auto rounded border border-line bg-background p-3 font-mono text-[11px] leading-relaxed text-muted">
             {askResult

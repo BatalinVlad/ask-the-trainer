@@ -1,6 +1,6 @@
 from pathlib import Path
 
-from app.chunking import chunk_text
+from app.chunking import chunk_text, embeddable_text
 
 DOCS = Path(__file__).resolve().parents[1] / "data" / "trainers" / "vlad" / "docs"
 
@@ -31,3 +31,9 @@ def test_chunks_are_readable_sections():
     assert all("SYNTHETIC" not in c.text for c in chunks)
     fasted = next(c for c in chunks if "Fasted cardio" in c.heading_path)
     assert "not required" in fasted.text.lower()
+
+
+def test_embeddable_text_prefixes_heading_path():
+    text = embeddable_text("Cardio and fat loss > Fasted cardio", "Fed cardio is usually better.")
+    assert text.startswith("Cardio and fat loss > Fasted cardio")
+    assert "Fed cardio is usually better." in text

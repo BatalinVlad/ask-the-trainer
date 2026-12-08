@@ -47,6 +47,15 @@ def token_count(text: str) -> int:
     return len(ENC.encode(text))
 
 
+def embeddable_text(heading_path: str, text: str) -> str:
+    """Section title plus body so retrieval can match the heading Stage 3 eval scores on."""
+    heading = (heading_path or "").strip()
+    body = (text or "").strip()
+    if heading and body:
+        return f"{heading}\n{body}"
+    return heading or body
+
+
 def parse_file(filename: str, data: bytes) -> str:
     name = filename.lower()
     if name.endswith(".pdf"):

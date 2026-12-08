@@ -9,7 +9,8 @@ def test_health_shape():
     assert res.status_code == 200
     body = res.json()
     assert body["api"] == "ok"
-    assert body["stage"] == "vlad-rag"
+    assert body["stage"] == "voice-admin"
     assert body["rag_wired"] is True
+    assert "style_points" in body
     assert "qdrant" in body
     assert "openai_key_set" in body
