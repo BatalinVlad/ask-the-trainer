@@ -15,7 +15,7 @@ from app.db import Document, StyleCard, StyleExample, Trainer, get_session, init
 from app.llm import REFUSAL, chat_complete, embed_query
 from app.qdrant_store import STYLE_COLLECTION, ensure_collection, points_count
 
-STAGE = "voice-admin"
+STAGE = "eval-ship"
 
 
 @asynccontextmanager

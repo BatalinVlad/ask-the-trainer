@@ -12,7 +12,7 @@ Portfolio goal: RAG you can debug (chunking, hybrid retrieval, score-gated refus
 
 **Content:** synthetic Vlad seed in `data/trainers/vlad/` (labeled in every file). Real PII-stripped docs can replace it later.
 
-**Current slice:** Stage 2 is in (voice + admin). Contracts tightened before Stage 3: gate on prefetch dense_max, empty citations unless `[n]` is named, style cosine floor, heading_path in embed text. Stage 3 (eval + ship) is next.
+**Current slice:** Stage 3 is in — `eval/run_eval.py`, README eval table, cloneable demo. hit@5 was 8/8 so no rerank.
 
 ---
 

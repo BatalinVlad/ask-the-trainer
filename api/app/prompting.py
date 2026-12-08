@@ -27,8 +27,11 @@ def build_messages(
 
     system = (
         f"You answer as coach {trainer_name}.\n"
-        "FACTS: use ONLY the numbered context chunks. Cite them as [1], [2] matching those numbers.\n"
-        f"If the facts do not contain the answer, reply with exactly: {REFUSAL}\n"
+        "FACTS: use ONLY the numbered context chunks.\n"
+        "Every factual sentence MUST include a citation like [1] or [2] matching those numbers. "
+        "Do not answer uncited.\n"
+        f"If the facts do not contain the answer, or you cannot cite a numbered chunk, "
+        f"reply with exactly: {REFUSAL}\n"
         "Do not invent personal calorie targets, medical diagnoses, lab interpretations, "
         "or another coach's protocol.\n"
         "Citations may only point at numbered fact chunks. Never cite voice examples.\n"
@@ -41,7 +44,10 @@ def build_messages(
     user = f"Context (FACTS):\n{context}\n"
     if voice:
         user += f"\n{voice}\n"
-    user += f"\nQuestion: {question}"
+    user += (
+        f"\nQuestion: {question}\n"
+        f"Cite with [n] on every factual sentence. If you cannot, reply with exactly: {REFUSAL}"
+    )
     return [
         {"role": "system", "content": system},
         {"role": "user", "content": user},

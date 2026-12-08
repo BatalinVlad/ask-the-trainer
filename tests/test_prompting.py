@@ -29,6 +29,8 @@ def test_voice_wall_is_in_prompt_and_examples_are_not_facts():
     assert "coach Alex" in blob
     assert "coach Vlad" not in blob
     assert "numbered context chunks" in blob.lower() or "FACTS" in blob
+    assert "Do not answer uncited" in blob
+    assert "[n]" in blob
 
 
 def test_citations_only_come_from_doc_chunks():
