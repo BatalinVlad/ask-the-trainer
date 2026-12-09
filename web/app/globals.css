@@ -37,6 +37,22 @@ body:has(.theme-ask) {
   color: #1a2b3c;
 }
 
+a[href],
+button:not(:disabled),
+summary,
+label[for],
+label:has(input, select, button),
+select:not(:disabled),
+[role="button"]:not([aria-disabled="true"]),
+[role="radio"],
+[role="tab"] {
+  cursor: pointer;
+}
+
+button:disabled {
+  cursor: not-allowed;
+}
+
 .sr-only {
   position: absolute;
   width: 1px;

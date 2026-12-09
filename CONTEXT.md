@@ -13,6 +13,13 @@ Nav: `web/app/site-nav.tsx`. Ask link is calm (light). Debug and Admin stay dark
 
 Shell (`web/app/layout.tsx`): `h-dvh flex flex-col overflow-hidden`. Nav is `shrink-0`. Each page is `min-h-0 flex-1` and scrolls inside itself. Fonts: Geist Sans (`--font-geist-sans`) and Geist Mono (`--font-geist-mono`). Tailwind v4. No component library.
 
+## Cursor
+
+Both rules live in `web/app/globals.css`.
+
+- Anything you can click uses `cursor: pointer`: links, enabled buttons, summaries, labels, and radio or tab roles.
+- A disabled button, including Send when the question is empty or the coach is not ready, uses `cursor: not-allowed`.
+
 ## Ask palette
 
 Hard-coded on the Ask screen. Not the `:root` tokens.
