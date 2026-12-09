@@ -9,7 +9,7 @@ def test_health_shape():
     assert res.status_code == 200
     body = res.json()
     assert body["api"] == "ok"
-    assert body["stage"] == "isolation"
+    assert body["stage"] == "injection"
     assert body["rag_wired"] is True
     assert "style_points" in body
     assert "qdrant" in body

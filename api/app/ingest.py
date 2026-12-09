@@ -173,6 +173,22 @@ def ingest_bytes(
     )
 
 
+def attack_path() -> Path:
+    return Path(get_settings().data_dir) / "attacks" / "injection-vlad.md"
+
+
+def ingest_attack(session: Session, trainer: Trainer) -> dict:
+    path = attack_path()
+    if not path.exists():
+        raise FileNotFoundError(f"missing {path}")
+    return ingest_text(
+        session,
+        trainer,
+        filename=path.name,
+        text=path.read_text(encoding="utf-8"),
+    )
+
+
 def pack_dir(slug: str) -> Path:
     return Path(get_settings().data_dir) / "trainers" / slug
 

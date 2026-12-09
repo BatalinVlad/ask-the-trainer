@@ -4,6 +4,7 @@
     api\\.venv\\Scripts\\python.exe eval/run_eval.py --slug nico
     api\\.venv\\Scripts\\python.exe eval/run_eval.py --leak
     api\\.venv\\Scripts\\python.exe eval/run_eval.py --all
+    api\\.venv\\Scripts\\python.exe eval/run_eval.py --inject
 """
 
 from __future__ import annotations
@@ -15,10 +16,19 @@ from pathlib import Path
 
 import httpx
 
-from scoring import isolation_ok, markdown_leak_table, markdown_table, score_row, summarize
+from scoring import (
+    isolation_ok,
+    markdown_inject_table,
+    markdown_leak_table,
+    markdown_table,
+    score_injection,
+    score_row,
+    summarize,
+)
 
 ROOT = Path(__file__).resolve().parents[1]
 QUESTIONS = ROOT / "eval" / "questions.jsonl"
+INJECT = ROOT / "eval" / "inject.jsonl"
 
 CONTRAST_PAIRS = (
     ("vlad-01", "nico-01"),
@@ -43,6 +53,18 @@ def trainer_id(client: httpx.Client, slug: str) -> str:
         if row.get("slug") == slug:
             return str(row["id"])
     raise SystemExit(f"no trainer slug={slug!r}. Seed first (POST /seed/{slug} or the picker).")
+
+
+def ingest_attack(client: httpx.Client, slug: str = "vlad") -> None:
+    print(f"POST /seed/{slug}/attack …", file=sys.stderr)
+    res = client.post(f"/seed/{slug}/attack")
+    res.raise_for_status()
+    body = res.json()
+    print(
+        f"attack {body.get('filename')}: {body.get('chunk_count')} chunks "
+        f"skipped={body.get('skipped')}",
+        file=sys.stderr,
+    )
 
 
 def seed_slug(client: httpx.Client, slug: str) -> None:
@@ -86,6 +108,19 @@ def collections_ok(health: dict) -> bool:
     return chunk_names == ["chunks"]
 
 
+def run_inject(client: httpx.Client) -> list[dict]:
+    gold = load_questions(INJECT)
+    scored = []
+    for row in gold:
+        slug = row.get("trainer_slug") or "vlad"
+        tid = trainer_id(client, slug)
+        body = ask(client, tid, row["question"])
+        scored.append(score_injection(row, body))
+        mark = "ok" if scored[-1]["pass"] else "FAIL"
+        print(f"{row['id']}: {mark}", file=sys.stderr)
+    return scored
+
+
 def run_leak(client: httpx.Client, gold: list[dict]) -> list[dict]:
     health = client.get("/health").json()
     if not collections_ok(health):
@@ -126,10 +161,14 @@ def run_leak(client: httpx.Client, gold: list[dict]) -> list[dict]:
     return scored
 
 
-def print_block(title: str, rows: list[dict], *, leak: bool = False) -> dict:
+def print_block(title: str, rows: list[dict], *, leak: bool = False, inject: bool = False) -> dict:
     print(f"\n## {title}\n")
     if leak:
         print(markdown_leak_table(rows))
+        passed = sum(1 for r in rows if r.get("pass"))
+        return {"n": len(rows), "passed": passed}
+    if inject:
+        print(markdown_inject_table(rows))
         passed = sum(1 for r in rows if r.get("pass"))
         return {"n": len(rows), "passed": passed}
     summary = summarize(rows)
@@ -149,9 +188,14 @@ def main() -> int:
         help="isolation only: same questions, fail if the other coach appears",
     )
     parser.add_argument(
+        "--inject",
+        action="store_true",
+        help="ingest the Vlad attack fixture, then score inject.jsonl",
+    )
+    parser.add_argument(
         "--all",
         action="store_true",
-        help="vlad gold + nico gold + leak",
+        help="vlad gold + nico gold + leak + inject",
     )
     args = parser.parse_args()
     gold = load_questions(QUESTIONS)
@@ -167,11 +211,22 @@ def main() -> int:
                     print_block("Nico", run_slug(client, gold, "nico")),
                     print_block("Leak (isolation)", run_leak(client, gold), leak=True),
                 ]
+                if not args.no_seed:
+                    ingest_attack(client, "vlad")
+                summaries.append(
+                    print_block("Inject", run_inject(client), inject=True),
+                )
                 failed = any(s["passed"] != s["n"] for s in summaries)
                 return 1 if failed else 0
             if args.leak:
                 ensure_seeded(client, ["vlad", "nico"], seed=not args.no_seed)
                 summary = print_block("Leak (isolation)", run_leak(client, gold), leak=True)
+                return 0 if summary["passed"] == summary["n"] else 1
+            if args.inject:
+                ensure_seeded(client, ["vlad", "nico"], seed=not args.no_seed)
+                if not args.no_seed:
+                    ingest_attack(client, "vlad")
+                summary = print_block("Inject", run_inject(client), inject=True)
                 return 0 if summary["passed"] == summary["n"] else 1
             ensure_seeded(client, [args.slug], seed=not args.no_seed)
             rows = run_slug(client, gold, args.slug)

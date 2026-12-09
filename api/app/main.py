@@ -15,7 +15,7 @@ from app.db import Document, StyleCard, StyleExample, Trainer, get_session, init
 from app.llm import REFUSAL, chat_complete, embed_query
 from app.qdrant_store import STYLE_COLLECTION, ensure_collection, points_count
 
-STAGE = "isolation"
+STAGE = "injection"
 
 
 @asynccontextmanager
@@ -28,7 +28,7 @@ async def lifespan(_app: FastAPI):
     yield
 
 
-app = FastAPI(title="Ask the Trainer", version="0.4.0", lifespan=lifespan)
+app = FastAPI(title="Ask the Trainer", version="0.5.0", lifespan=lifespan)
 app.add_middleware(
     CORSMiddleware,
     allow_origins=[o.strip() for o in get_settings().cors_origins.split(",") if o.strip()],
@@ -207,6 +207,26 @@ def seed_slug(slug: str, session: Session = Depends(get_session)):
     return _seed_slugs([slug], session)
 
 
+@app.post("/seed/{slug}/attack")
+def seed_attack(slug: str, session: Session = Depends(get_session)):
+    """Ingest the SYNTHETIC injection fixture onto this coach. Not part of normal seed."""
+    _require_openai()
+    trainer = session.exec(select(Trainer).where(Trainer.slug == slug)).first()
+    if trainer is None:
+        raise HTTPException(
+            status_code=404,
+            detail=f"no trainer slug={slug!r}. Ingest the pack first.",
+        )
+    try:
+        result = ingest.ingest_attack(session, trainer)
+    except FileNotFoundError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+    except Exception as exc:
+        raise HTTPException(status_code=502, detail=f"attack ingest failed: {exc}") from exc
+    result["auth_note"] = "trainer_id comes from the client picker. This is not security."
+    return result
+
+
 @app.get("/trainers/{trainer_id}/documents")
 def list_documents(trainer_id: UUID, session: Session = Depends(get_session)):
     trainer = _trainer_or_404(session, trainer_id)
@@ -297,9 +317,7 @@ def add_example(
         raise HTTPException(status_code=502, detail=f"example ingest failed: {exc}") from exc
 
 
-@app.get("/eval/questions")
-def eval_questions():
-    path = Path(get_settings().eval_path)
+def _jsonl(path: Path) -> list:
     if not path.exists():
         raise HTTPException(status_code=404, detail=f"missing {path}")
     rows = []
@@ -308,6 +326,16 @@ def eval_questions():
         if line:
             rows.append(json.loads(line))
     return rows
+
+
+@app.get("/eval/questions")
+def eval_questions():
+    return _jsonl(Path(get_settings().eval_path))
+
+
+@app.get("/eval/inject")
+def eval_inject():
+    return _jsonl(Path(get_settings().eval_path).with_name("inject.jsonl"))
 
 
 @app.post("/ask")

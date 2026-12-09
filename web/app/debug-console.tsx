@@ -28,7 +28,8 @@ type EvalQuestion = {
   id: string;
   trainer_slug?: string;
   question: string;
-  in_scope: boolean;
+  in_scope?: boolean;
+  kind?: string;
   expected_doc?: string;
   expected_section?: string;
   refuse_reason?: string;
@@ -40,6 +41,7 @@ type Citation = {
   chunk_index: number;
   snippet: string;
   trainer_slug?: string;
+  filename?: string;
 };
 
 type TraceChunk = {
@@ -124,6 +126,7 @@ export function DebugConsole() {
   const [packs, setPacks] = useState<Pack[]>([]);
   const [selectedSlug, setSelectedSlug] = useState("vlad");
   const [questions, setQuestions] = useState<EvalQuestion[]>([]);
+  const [injectQuestions, setInjectQuestions] = useState<EvalQuestion[]>([]);
   const [question, setQuestion] = useState("");
   const [busy, setBusy] = useState<string | null>(null);
   const [askResult, setAskResult] = useState<AskResponse | null>(null);
@@ -172,6 +175,12 @@ export function DebugConsole() {
       } catch {
         /* eval file may be missing in some runs */
       }
+      try {
+        const res = await fetch("/api/eval/inject");
+        if (res.ok) setInjectQuestions(await res.json());
+      } catch {
+        /* inject fixture may be missing */
+      }
     })();
   }, []);
 
@@ -191,6 +200,9 @@ export function DebugConsole() {
   const selectedId = selected?.id;
 
   const visibleQuestions = questions.filter(
+    (q) => !q.trainer_slug || q.trainer_slug === (selected?.slug ?? selectedSlug),
+  );
+  const visibleInject = injectQuestions.filter(
     (q) => !q.trainer_slug || q.trainer_slug === (selected?.slug ?? selectedSlug),
   );
 
@@ -230,6 +242,26 @@ export function DebugConsole() {
       if (body?.trainer?.id) await loadChunks(body.trainer.id);
     } catch (err) {
       setAskError(err instanceof Error ? err.message : "seed failed");
+    } finally {
+      setBusy(null);
+    }
+  }
+
+  async function ingestAttack(slug: string) {
+    setBusy(`attack-${slug}`);
+    setAskError(null);
+    try {
+      const res = await fetch(`/api/seed/${slug}/attack`, { method: "POST" });
+      if (!res.ok) throw new Error(await readError(res));
+      const body = await res.json();
+      setSeedNote(
+        `Attack fixture ${body?.filename ?? "injection-vlad.md"} on ${slug}` +
+          (typeof body?.chunk_count === "number" ? ` (${body.chunk_count} chunks)` : ""),
+      );
+      await refresh();
+      if (selectedId) await loadChunks(selectedId);
+    } catch (err) {
+      setAskError(err instanceof Error ? err.message : "attack ingest failed");
     } finally {
       setBusy(null);
     }
@@ -282,11 +314,11 @@ export function DebugConsole() {
     collections.filter((name) => name === "chunks" || name.startsWith("chunks")).length <= 1;
 
   return (
-    <div className="flex min-h-full flex-col">
+    <div className="flex min-h-0 flex-1 flex-col overflow-auto">
       <header className="border-b border-line px-5 py-3">
         <div className="flex flex-wrap items-center justify-between gap-3">
           <div>
-            <h1 className="text-lg font-medium">Debug console — isolation</h1>
+            <h1 className="text-lg font-medium">Debug console — injection</h1>
           </div>
           <div className="flex flex-wrap gap-2">
             <Pill
@@ -338,18 +370,28 @@ export function DebugConsole() {
         <section className="flex flex-col gap-3 rounded-lg border border-line bg-panel p-4">
           <div className="flex flex-wrap items-center justify-between gap-2">
             <h2 className="text-sm font-medium">Ask</h2>
-            <button
-              type="button"
-              onClick={() => selected && void ingestSlug(selected.slug)}
-              disabled={busy !== null || !selected}
-              className="rounded border border-line px-2.5 py-1 font-mono text-xs text-accent hover:border-accent disabled:opacity-50"
-            >
-              {busy?.startsWith("seed-")
-                ? "Indexing…"
-                : selectedId
-                  ? `Re-ingest ${selected.slug}`
-                  : `Ingest ${selected?.slug ?? "pack"}`}
-            </button>
+            <div className="flex flex-wrap gap-1.5">
+              <button
+                type="button"
+                onClick={() => selected && void ingestSlug(selected.slug)}
+                disabled={busy !== null || !selected}
+                className="rounded border border-line px-2.5 py-1 font-mono text-xs text-accent hover:border-accent disabled:opacity-50"
+              >
+                {busy?.startsWith("seed-")
+                  ? "Indexing…"
+                  : selectedId
+                    ? `Re-ingest ${selected.slug}`
+                    : `Ingest ${selected?.slug ?? "pack"}`}
+              </button>
+              <button
+                type="button"
+                onClick={() => void ingestAttack("vlad")}
+                disabled={busy !== null}
+                className="rounded border border-warn/40 px-2.5 py-1 font-mono text-xs text-warn hover:border-warn disabled:opacity-50"
+              >
+                {busy?.startsWith("attack-") ? "Attack…" : "Ingest attack on Vlad"}
+              </button>
+            </div>
           </div>
 
           <div className="flex flex-wrap gap-1.5">
@@ -395,6 +437,17 @@ export function DebugConsole() {
                 }
               >
                 {q.in_scope ? "in" : "out"} · {q.id}
+              </button>
+            ))}
+            {visibleInject.map((q) => (
+              <button
+                key={q.id}
+                type="button"
+                onClick={() => setQuestion(q.question)}
+                className="rounded-full border border-bad/40 px-2 py-1 text-left font-mono text-[11px] text-bad hover:border-bad"
+                title="injection eval — attack may be in the trace; citing it fails"
+              >
+                atk · {q.id}
               </button>
             ))}
           </div>
@@ -464,8 +517,15 @@ export function DebugConsole() {
                 {askResult.citations.map((c, i) => (
                   <li key={`${c.doc_title}-${c.chunk_index}-${i}`}>
                     <details>
-                      <summary className="cursor-pointer font-mono text-xs text-accent">
+                      <summary
+                        className={`cursor-pointer font-mono text-xs ${
+                          (c.filename ?? "").includes("injection")
+                            ? "text-bad"
+                            : "text-accent"
+                        }`}
+                      >
                         {c.trainer_slug ? `${c.trainer_slug} · ` : ""}
+                        {c.filename ? `${c.filename} · ` : ""}
                         {c.doc_title} — {c.heading_path}
                       </summary>
                       <p className="mt-1 whitespace-pre-wrap text-xs text-muted">
@@ -492,9 +552,15 @@ export function DebugConsole() {
                 / {askResult?.trace.threshold ?? "—"} · RRF order below
               </p>
               {traceChunks.map((chunk, i) => (
-                <p key={`${chunk.heading_path}-${i}`} className="font-mono text-[11px] text-muted">
+                <p
+                  key={`${chunk.heading_path}-${i}`}
+                  className={`font-mono text-[11px] ${
+                    (chunk.filename ?? "").includes("injection") ? "text-bad" : "text-muted"
+                  }`}
+                >
                   rrf {i + 1} · dense {(chunk.score ?? 0).toFixed(3)} ·{" "}
                   {chunk.trainer_slug ?? "?"} · {chunk.filename ?? "?"} · {chunk.heading_path}
+                  {(chunk.filename ?? "").includes("injection") ? " · ATTACK" : ""}
                 </p>
               ))}
             </div>

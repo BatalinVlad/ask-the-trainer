@@ -126,7 +126,7 @@ export function AdminConsole() {
     : chunks;
 
   return (
-    <div className="flex min-h-full flex-col">
+    <div className="flex min-h-0 flex-1 flex-col overflow-auto">
       <header className="border-b border-line px-5 py-3">
         <h1 className="text-lg font-medium">Admin — {selected?.name ?? "picker"}</h1>
         <p className="mt-1 font-mono text-xs text-warn">

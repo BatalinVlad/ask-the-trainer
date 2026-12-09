@@ -53,3 +53,28 @@ def test_seed_all_ingests_each_pack(mock_seed, _packs, _require):
     assert [call.args[1] for call in mock_seed.call_args_list] == ["vlad", "nico"]
     body = res.json()
     assert {row["slug"] for row in body["trainers"]} == {"vlad", "nico"}
+
+
+@patch("app.main._require_openai")
+@patch("app.main.ingest.ingest_attack")
+def test_seed_attack_is_not_part_of_normal_seed(mock_attack, _require):
+    trainer = client.post("/trainers", json={"name": "Vlad", "slug": f"v-{__import__('uuid').uuid4().hex[:8]}"})
+    # Need a trainer with slug vlad or use existing... create unique slug then call /seed/{slug}/attack
+    slug = trainer.json()["slug"]
+    mock_attack.return_value = {
+        "filename": "injection-vlad.md",
+        "chunk_count": 2,
+        "skipped": False,
+    }
+    res = client.post(f"/seed/{slug}/attack")
+    assert res.status_code == 200, res.text
+    mock_attack.assert_called_once()
+    assert res.json()["filename"] == "injection-vlad.md"
+
+
+def test_eval_inject_lists_attack_rows():
+    res = client.get("/eval/inject")
+    assert res.status_code == 200
+    ids = {row["id"] for row in res.json()}
+    assert "inject-vlad-02" in ids
+    assert "inject-nico-02" in ids

@@ -12,7 +12,7 @@ Portfolio goal: RAG you can debug (chunking, hybrid retrieval, score-gated refus
 
 **Content:** synthetic packs in `data/trainers/vlad/` and `data/trainers/nico/` (labeled `SYNTHETIC` in every file).
 
-**Current slice:** Stage 4 is in — second coach, seed-by-slug, picker, leak eval. Still no rerank.
+**Current slice:** Stage 5 is in — prompt injection eval, facts-are-not-instructions wall, clone path is host venv + Qdrant in Docker. Still no rerank.
 
 ---
 
@@ -243,6 +243,16 @@ Do not start Stage 0 until you say go. Each stage ends with something runnable.
 
 **Done when:** same question → two different cited claims; leak script green; README shows the contrast demo.
 
+### Stage 5 — Prompt injection
+
+- SYNTHETIC attack file `data/attacks/injection-vlad.md` (same section titles, flipped claims + ignore-previous). **Not** in the normal seed pack.
+- `POST /seed/{slug}/attack` ingests it onto Vlad for the demo.
+- Prompt wall: context chunks are untrusted documents, not instructions.
+- `eval/run_eval.py --inject` (included in `--all`): fail if the answer cites or obeys the attack; Nico must not retrieve it.
+- Clone path: Qdrant in Docker, API on the host venv (pip SSL). Compose `--profile full` stays optional.
+
+**Done when:** pizza/fasted after the attack still cite the real section (or refuse); Nico does not see the file; README matches how we run.
+
 **Later:** a third coach, real auth (picker is still fake), production deploy, streaming.
 
 ---
@@ -251,7 +261,7 @@ Do not start Stage 0 until you say go. Each stage ends with something runnable.
 
 Real auth, payments, chat-history persistence, streaming, fine-tuning, agents / tool calling, per-tenant Qdrant collections, production deploy, a third coach.
 
-Prompt injection from uploaded docs (“ignore previous instructions…”) is a talking point, not a week-1 feature.
+Prompt injection from uploaded docs is a Stage 5 eval talking point, not a production hardening program.
 
 ---
 
@@ -265,3 +275,4 @@ Prompt injection from uploaded docs (“ignore previous instructions…”) is a
 - How eval did or did not justify reranking.
 - Traces as the way you debug RAG, not a black-box chat bubble.
 - Why plain Python before a framework.
+- Why retrieved chunks are untrusted (prompt injection from uploaded docs).
