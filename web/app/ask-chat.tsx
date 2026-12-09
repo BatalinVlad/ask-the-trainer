@@ -12,11 +12,6 @@ type Citation = {
   filename?: string;
 };
 
-type AskResponse = {
-  answer: string;
-  citations: Citation[];
-};
-
 type Source = {
   n: number;
   label: string;
@@ -27,9 +22,68 @@ type ChatMessage = {
   id: string;
   role: "user" | "coach";
   text: string;
+  coachSlug: string;
+  coachName: string;
   sources?: Source[];
   pending?: boolean;
 };
+
+type StreamDone = {
+  answer: string;
+  citations: Citation[];
+};
+
+function parseSseBlock(block: string): { event: string; data: string } | null {
+  let event = "message";
+  const dataLines: string[] = [];
+  for (const raw of block.split("\n")) {
+    const line = raw.replace(/\r$/, "");
+    if (line.startsWith("event:")) event = line.slice(6).trim();
+    else if (line.startsWith("data:")) dataLines.push(line.slice(5).trimStart());
+  }
+  if (!dataLines.length) return null;
+  return { event, data: dataLines.join("\n") };
+}
+
+async function readAskStream(
+  res: Response,
+  onToken: (token: string) => void,
+): Promise<StreamDone> {
+  if (!res.body) throw new Error("ask stream empty");
+  const reader = res.body.getReader();
+  const decoder = new TextDecoder();
+  let buf = "";
+  let done: StreamDone | null = null;
+  while (true) {
+    const chunk = await reader.read();
+    buf += decoder.decode(chunk.value ?? new Uint8Array(), { stream: !chunk.done });
+    const parts = buf.split("\n\n");
+    buf = parts.pop() ?? "";
+    for (const block of parts) {
+      const parsed = parseSseBlock(block);
+      if (!parsed) continue;
+      const payload = JSON.parse(parsed.data) as {
+        t?: string;
+        detail?: string;
+        answer?: string;
+        citations?: Citation[];
+      };
+      if (parsed.event === "token" && payload.t) onToken(payload.t);
+      if (parsed.event === "error") {
+        throw new Error(payload.detail || "ask stream failed");
+      }
+      if (parsed.event === "done") {
+        done = {
+          answer: payload.answer ?? "",
+          citations: payload.citations ?? [],
+        };
+      }
+    }
+    if (chunk.done) break;
+  }
+  if (!done) throw new Error("ask stream ended without done");
+  return done;
+}
 
 const COACHES = [
   {
@@ -158,6 +212,19 @@ export function AskChat() {
     threadEnd.current?.scrollIntoView({ block: "end" });
   }, [messages, selected.slug, busy]);
 
+  function patchCoach(
+    slug: string,
+    pendingId: string,
+    update: (message: ChatMessage) => ChatMessage,
+  ) {
+    setThreads((prev) => ({
+      ...prev,
+      [slug]: (prev[slug] ?? []).map((message) =>
+        message.id === pendingId ? update(message) : message,
+      ),
+    }));
+  }
+
   async function loadNotes(slug: string) {
     setBusy("load");
     setBanner(null);
@@ -177,9 +244,12 @@ export function AskChat() {
 
   async function ask(text: string) {
     const question = text.trim();
+    const askedSlug = selected.slug;
+    const askedId = selected.id;
+    const askedName = selected.name;
     if (!question || busy) return;
-    if (!selected?.id) {
-      setBanner(`Load ${selected.name}'s notes before asking.`);
+    if (!askedId) {
+      setBanner(`Load ${askedName}'s notes before asking.`);
       return;
     }
 
@@ -187,14 +257,23 @@ export function AskChat() {
       id: crypto.randomUUID(),
       role: "user",
       text: question,
+      coachSlug: askedSlug,
+      coachName: askedName,
     };
     const pendingId = crypto.randomUUID();
     setThreads((prev) => ({
       ...prev,
-      [selected.slug]: [
-        ...(prev[selected.slug] ?? []),
+      [askedSlug]: [
+        ...(prev[askedSlug] ?? []),
         userMessage,
-        { id: pendingId, role: "coach", text: "", pending: true },
+        {
+          id: pendingId,
+          role: "coach",
+          text: "",
+          coachSlug: askedSlug,
+          coachName: askedName,
+          pending: true,
+        },
       ],
     }));
     setDraft("");
@@ -202,42 +281,38 @@ export function AskChat() {
     setBusy("ask");
 
     try {
-      const res = await fetch("/api/ask", {
+      const res = await fetch("/api/ask/stream", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ trainer_id: selected.id, question }),
+        body: JSON.stringify({ trainer_id: askedId, question }),
       });
       if (!res.ok) throw new Error("ask failed");
-      const body = (await res.json()) as AskResponse;
+      const body = await readAskStream(res, (token) => {
+        patchCoach(askedSlug, pendingId, (message) => ({
+          ...message,
+          text: message.text + token,
+        }));
+      });
       const sources = sourcesFrom(body.answer, body.citations ?? []);
-      setThreads((prev) => ({
-        ...prev,
-        [selected.slug]: (prev[selected.slug] ?? []).map((message) =>
-          message.id === pendingId
-            ? { ...message, text: body.answer, sources, pending: false }
-            : message,
-        ),
+      patchCoach(askedSlug, pendingId, (message) => ({
+        ...message,
+        text: body.answer || message.text,
+        sources,
+        pending: false,
       }));
     } catch {
-      setThreads((prev) => ({
-        ...prev,
-        [selected.slug]: (prev[selected.slug] ?? []).map((message) =>
-          message.id === pendingId
-            ? {
-                ...message,
-                pending: false,
-                text: "I could not reach the notes just now. Ask again in a moment.",
-              }
-            : message,
-        ),
+      patchCoach(askedSlug, pendingId, (message) => ({
+        ...message,
+        pending: false,
+        text:
+          message.text ||
+          "I could not reach the notes just now. Ask again in a moment.",
       }));
     } finally {
       setBusy(null);
       composer.current?.focus();
     }
   }
-
-  const warm = selected.slug === "nico";
 
   return (
     <div className="theme-ask flex min-h-0 flex-1 flex-col bg-[#f4f8fc] text-[#1a2b3c]">
@@ -360,19 +435,21 @@ export function AskChat() {
                   <li key={message.id} className="flex justify-start gap-2.5">
                     <span
                       className={`mt-0.5 flex h-8 w-8 shrink-0 items-center justify-center rounded-full text-xs font-semibold ${
-                        warm
+                        message.coachSlug === "nico"
                           ? "bg-[#ffe4c8] text-[#c56a1a]"
                           : "bg-[#d7ebfb] text-[#1f6aa5]"
                       }`}
                     >
-                      {selected.name.slice(0, 1)}
+                      {message.coachName.slice(0, 1)}
                     </span>
                     <div
                       className={`max-w-[85%] rounded-2xl rounded-tl-md border bg-white px-4 py-3 shadow-sm ${
-                        warm ? "border-[#f3ddc4]" : "border-[#d5e6f5]"
+                        message.coachSlug === "nico"
+                          ? "border-[#f3ddc4]"
+                          : "border-[#d5e6f5]"
                       }`}
                     >
-                      {message.pending ? (
+                      {message.pending && !message.text ? (
                         <span className="flex h-6 items-center gap-1" aria-label="Writing">
                           <span className="ask-dot h-1.5 w-1.5 rounded-full bg-[#7eb6e8]" />
                           <span className="ask-dot h-1.5 w-1.5 rounded-full bg-[#7eb6e8]" />
@@ -381,10 +458,13 @@ export function AskChat() {
                       ) : (
                         <>
                           <p className="mb-1 text-xs font-semibold text-[#5d7286]">
-                            {selected.name}
+                            {message.coachName}
                           </p>
                           <AnswerText text={message.text} />
-                          {message.sources?.length ? (
+                          {message.pending ? (
+                            <span className="mt-1 inline-block h-1.5 w-1.5 rounded-full bg-[#7eb6e8]" />
+                          ) : null}
+                          {!message.pending && message.sources?.length ? (
                             <div className="mt-3 border-t border-[#e7eef5] pt-2">
                               <p className="text-[11px] font-semibold uppercase tracking-wider text-[#7d93a6]">
                                 From the notes

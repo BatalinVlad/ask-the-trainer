@@ -12,7 +12,7 @@ Portfolio goal: RAG you can debug (chunking, hybrid retrieval, score-gated refus
 
 **Content:** synthetic packs in `data/trainers/vlad/` and `data/trainers/nico/` (labeled `SYNTHETIC` in every file).
 
-**Current slice:** Stage 5 is in — prompt injection eval, facts-are-not-instructions wall, clone path is host venv + Qdrant in Docker. Still no rerank.
+**Current slice:** Stage 6 is in — screen isolation (in-flight UI races) + streaming on Ask. JSON `/ask` still used by eval and Debug. Still no rerank, no real auth.
 
 ---
 
@@ -253,13 +253,27 @@ Do not start Stage 0 until you say go. Each stage ends with something runnable.
 
 **Done when:** pizza/fasted after the attack still cite the real section (or refuse); Nico does not see the file; README matches how we run.
 
-**Later:** a third coach, real auth (picker is still fake), production deploy, streaming.
+### Stage 6 — Screen isolation + streaming Ask
+
+Gate: the data-leak investigation is closed. Retrieval already isolates (`--leak` 8/8, inject-nico-02). The remaining leaks were **on screen**, not in Qdrant.
+
+- Admin mixed-name header is already patched: the title follows **loaded** notes, switch clears the old card/chunks, stale fetches are ignored.
+- Finish the same race on Debug and Ask:
+  - Debug: clear chunk preview on coach switch; ignore `/ask` if the picker moved.
+  - Ask: write the reply onto the **slug that sent the question**, not whichever coach is selected when the HTTP response arrives.
+  - Never label a style hit with the current picker when `trainer_slug` is missing — show `?`.
+- Stream `/ask` on the Ask page (`/`). Score-gate refusal still skips the chat model (no fake stream). Debug still shows the full JSON trace when the stream ends. Eval keeps using the non-stream JSON body.
+- README demo starts on Ask (same question, two coaches), then Debug for traces / the attack file.
+
+**Done when:** switch coach mid-ask never paints the other coach’s notes or answer under this name; pizza still streams Vlad’s real claim; leak + inject eval still green.
+
+**Later:** a third coach, real auth (picker is still fake), production deploy.
 
 ---
 
 ## 8. Out of scope
 
-Real auth, payments, chat-history persistence, streaming, fine-tuning, agents / tool calling, per-tenant Qdrant collections, production deploy, a third coach.
+Real auth, payments, chat-history persistence, fine-tuning, agents / tool calling, per-tenant Qdrant collections, production deploy, a third coach.
 
 Prompt injection from uploaded docs is a Stage 5 eval talking point, not a production hardening program.
 
@@ -276,3 +290,4 @@ Prompt injection from uploaded docs is a Stage 5 eval talking point, not a produ
 - Traces as the way you debug RAG, not a black-box chat bubble.
 - Why plain Python before a framework.
 - Why retrieved chunks are untrusted (prompt injection from uploaded docs).
+- UI isolation vs retrieval isolation (an in-flight Ask must not land on the other coach’s thread).

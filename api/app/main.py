@@ -1,21 +1,23 @@
 import json
 from contextlib import asynccontextmanager
+from dataclasses import dataclass
 from pathlib import Path
 from uuid import UUID
 
 import httpx
 from fastapi import Depends, FastAPI, File, HTTPException, UploadFile
 from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import StreamingResponse
 from pydantic import BaseModel, Field
 from sqlmodel import Session, select
 
 from app import ingest, prompting, retrieval
 from app.config import get_settings
 from app.db import Document, StyleCard, StyleExample, Trainer, get_session, init_db
-from app.llm import REFUSAL, chat_complete, embed_query
+from app.llm import REFUSAL, chat_complete, chat_stream, embed_query
 from app.qdrant_store import STYLE_COLLECTION, ensure_collection, points_count
 
-STAGE = "injection"
+STAGE = "stream"
 
 
 @asynccontextmanager
@@ -28,7 +30,7 @@ async def lifespan(_app: FastAPI):
     yield
 
 
-app = FastAPI(title="Ask the Trainer", version="0.5.0", lifespan=lifespan)
+app = FastAPI(title="Ask the Trainer", version="0.6.0", lifespan=lifespan)
 app.add_middleware(
     CORSMiddleware,
     allow_origins=[o.strip() for o in get_settings().cors_origins.split(",") if o.strip()],
@@ -112,6 +114,111 @@ def _style_card_payload(card: StyleCard | None) -> dict | None:
 
 def _empty_style_trace() -> list:
     return []
+
+
+@dataclass
+class PreparedAsk:
+    trainer_slug: str
+    trainer_name: str
+    question: str
+    result: retrieval.SearchResult
+    threshold: float
+    style_examples: list
+    style_error: str | None
+    messages: list[dict[str, str]] | None
+    refuse_reason: str | None
+
+
+def _prepare_ask(body: AskBody, session: Session) -> PreparedAsk:
+    trainer = _trainer_or_404(session, body.trainer_id)
+    settings = get_settings()
+    query_dense = embed_query(body.question)
+    result = retrieval.search(
+        trainer_id=trainer.id,
+        question=body.question,
+        query_dense=query_dense,
+    )
+    if not result.chunks or result.max_score < settings.score_threshold:
+        return PreparedAsk(
+            trainer_slug=trainer.slug,
+            trainer_name=trainer.name,
+            question=body.question,
+            result=result,
+            threshold=settings.score_threshold,
+            style_examples=_empty_style_trace(),
+            style_error=None,
+            messages=None,
+            refuse_reason="score_gate" if result.chunks else "no_hits",
+        )
+
+    style_error: str | None = None
+    try:
+        style_examples = retrieval.search_style_examples(
+            trainer_id=trainer.id,
+            question=body.question,
+            query_dense=query_dense,
+        )
+    except Exception as exc:
+        style_examples = []
+        style_error = str(exc)
+
+    card = session.exec(select(StyleCard).where(StyleCard.trainer_id == trainer.id)).first()
+    messages = prompting.build_messages(
+        body.question,
+        result.chunks,
+        trainer_name=trainer.name,
+        style_card=_style_card_payload(card),
+        style_examples=style_examples,
+    )
+    return PreparedAsk(
+        trainer_slug=trainer.slug,
+        trainer_name=trainer.name,
+        question=body.question,
+        result=result,
+        threshold=settings.score_threshold,
+        style_examples=style_examples,
+        style_error=style_error,
+        messages=messages,
+        refuse_reason=None,
+    )
+
+
+def _ask_json(prep: PreparedAsk, answer: str, *, chat_called: bool) -> dict:
+    refused = answer.strip() == REFUSAL
+    citations = prompting.citations_from_answer(answer, prep.result.chunks)
+    if prep.refuse_reason:
+        reason = prep.refuse_reason
+        refused = True
+        citations = []
+    elif refused:
+        reason = "model_refusal"
+    elif not citations:
+        reason = "uncited"
+    else:
+        reason = "answered"
+    return {
+        "answer": answer,
+        "citations": citations,
+        "trace": {
+            "chunks": prep.result.chunks,
+            "style_examples": prep.style_examples,
+            "max_score": prep.result.max_score,
+            "dense_max": prep.result.max_score,
+            "threshold": prep.threshold,
+            "refused": refused,
+            "reason": reason,
+            "question": prep.question,
+            "trainer_slug": prep.trainer_slug,
+            "trainer_name": prep.trainer_name,
+            "chat_called": chat_called,
+            "voice_walled": chat_called,
+            "style_error": prep.style_error,
+        },
+    }
+
+
+def _sse(event: str, data: dict) -> str:
+    return f"event: {event}\ndata: {json.dumps(data, default=str)}\n\n"
 
 
 @app.get("/health")
@@ -340,87 +447,63 @@ def eval_inject():
 
 @app.post("/ask")
 def ask(body: AskBody, session: Session = Depends(get_session)):
+    """JSON ask. Eval and Debug use this. The Ask page uses /ask/stream."""
     _require_openai()
-    trainer = _trainer_or_404(session, body.trainer_id)
-    settings = get_settings()
     try:
-        query_dense = embed_query(body.question)
-        result = retrieval.search(
-            trainer_id=trainer.id,
-            question=body.question,
-            query_dense=query_dense,
-        )
+        prep = _prepare_ask(body, session)
+    except HTTPException:
+        raise
     except Exception as exc:
         raise HTTPException(status_code=502, detail=f"retrieval failed: {exc}") from exc
 
-    if not result.chunks or result.max_score < settings.score_threshold:
-        return {
-            "answer": REFUSAL,
-            "citations": [],
-            "trace": {
-                "chunks": result.chunks,
-                "style_examples": _empty_style_trace(),
-                "max_score": result.max_score,
-                "dense_max": result.max_score,
-                "threshold": settings.score_threshold,
-                "refused": True,
-                "reason": "score_gate" if result.chunks else "no_hits",
-                "question": body.question,
-                "trainer_slug": trainer.slug,
-                "trainer_name": trainer.name,
-                "chat_called": False,
-            },
-        }
+    if prep.refuse_reason or prep.messages is None:
+        return _ask_json(prep, REFUSAL, chat_called=False)
 
-    style_examples: list[dict] = []
-    style_error: str | None = None
     try:
-        style_examples = retrieval.search_style_examples(
-            trainer_id=trainer.id,
-            question=body.question,
-            query_dense=query_dense,
-        )
-    except Exception as exc:
-        style_examples = []
-        style_error = str(exc)
-
-    card = session.exec(select(StyleCard).where(StyleCard.trainer_id == trainer.id)).first()
-    messages = prompting.build_messages(
-        body.question,
-        result.chunks,
-        trainer_name=trainer.name,
-        style_card=_style_card_payload(card),
-        style_examples=style_examples,
-    )
-    try:
-        answer = chat_complete(messages)
+        answer = chat_complete(prep.messages)
     except Exception as exc:
         raise HTTPException(status_code=502, detail=f"chat failed: {exc}") from exc
+    return _ask_json(prep, answer, chat_called=True)
 
-    refused = answer.strip() == REFUSAL
-    citations = prompting.citations_from_answer(answer, result.chunks)
-    if refused:
-        reason = "model_refusal"
-    elif not citations:
-        reason = "uncited"
-    else:
-        reason = "answered"
-    return {
-        "answer": answer,
-        "citations": citations,
-        "trace": {
-            "chunks": result.chunks,
-            "style_examples": style_examples,
-            "max_score": result.max_score,
-            "dense_max": result.max_score,
-            "threshold": settings.score_threshold,
-            "refused": refused,
-            "reason": reason,
-            "question": body.question,
-            "trainer_slug": trainer.slug,
-            "trainer_name": trainer.name,
-            "chat_called": True,
-            "voice_walled": True,
-            "style_error": style_error,
+
+@app.post("/ask/stream")
+def ask_stream(body: AskBody, session: Session = Depends(get_session)):
+    """SSE: token events, then a done event with the same JSON shape as POST /ask.
+
+    Score-gate refusal emits only `done` — the chat model is not called.
+    """
+    _require_openai()
+    try:
+        prep = _prepare_ask(body, session)
+    except HTTPException:
+        raise
+    except Exception as exc:
+        raise HTTPException(status_code=502, detail=f"retrieval failed: {exc}") from exc
+
+    def events():
+        if prep.refuse_reason or prep.messages is None:
+            yield _sse("done", _ask_json(prep, REFUSAL, chat_called=False))
+            return
+        yield _sse(
+            "meta",
+            {"trainer_slug": prep.trainer_slug, "trainer_name": prep.trainer_name},
+        )
+        parts: list[str] = []
+        try:
+            for token in chat_stream(prep.messages):
+                parts.append(token)
+                yield _sse("token", {"t": token})
+        except Exception as exc:
+            yield _sse("error", {"detail": f"chat failed: {exc}"})
+            return
+        yield _sse("done", _ask_json(prep, "".join(parts).strip(), chat_called=True))
+
+    return StreamingResponse(
+        events(),
+        media_type="text/event-stream",
+        headers={
+            "Cache-Control": "no-cache",
+            "Connection": "keep-alive",
+            "X-Accel-Buffering": "no",
         },
-    }
+    )

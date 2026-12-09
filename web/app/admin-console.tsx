@@ -1,6 +1,6 @@
 "use client";
 
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 
 type Trainer = { id: string; slug: string; name: string };
 type Doc = { id: string; title: string; filename: string; created_at: string };
@@ -20,6 +20,13 @@ type StyleCard = {
   phrases: string[];
 };
 type StyleExample = { id: string; question: string; answer: string };
+type TrainerPayload = {
+  docs: Doc[] | null;
+  chunks: Chunk[] | null;
+  card: StyleCard | null;
+  cardLoaded: boolean;
+  examples: StyleExample[] | null;
+};
 
 async function readError(res: Response): Promise<string> {
   try {
@@ -42,28 +49,62 @@ export function AdminConsole() {
   const [error, setError] = useState<string | null>(null);
   const [note, setNote] = useState<string | null>(null);
   const [selectedSlug, setSelectedSlug] = useState("vlad");
+  const [loadedId, setLoadedId] = useState<string | null>(null);
+  const [loadingNotes, setLoadingNotes] = useState(false);
+  const selectedIdRef = useRef<string | undefined>(undefined);
 
   const selected = trainers.find((t) => t.slug === selectedSlug);
   const selectedId = selected?.id;
+  selectedIdRef.current = selectedId;
+  const loaded = trainers.find((t) => t.id === loadedId);
+  const headerName = loaded?.name ?? selected?.name ?? "picker";
 
   const refresh = useCallback(async () => {
     const list = await fetch("/api/trainers");
     if (list.ok) setTrainers(await list.json());
   }, []);
 
-  const loadTrainer = useCallback(async (trainerId: string) => {
+  const loadTrainer = useCallback(async (trainerId: string): Promise<TrainerPayload> => {
     const [docsRes, chunksRes, cardRes, exRes] = await Promise.all([
       fetch(`/api/trainers/${trainerId}/documents`),
       fetch(`/api/trainers/${trainerId}/chunks`),
       fetch(`/api/trainers/${trainerId}/style-card`),
       fetch(`/api/trainers/${trainerId}/examples`),
     ]);
-    if (docsRes.ok) setDocs((await docsRes.json()) as Doc[]);
-    if (chunksRes.ok) setChunks((await chunksRes.json()) as Chunk[]);
-    if (cardRes.ok) setCard((await cardRes.json()) as StyleCard);
-    else setCard(null);
-    if (exRes.ok) setExamples((await exRes.json()) as StyleExample[]);
+    return {
+      docs: docsRes.ok ? ((await docsRes.json()) as Doc[]) : null,
+      chunks: chunksRes.ok ? ((await chunksRes.json()) as Chunk[]) : null,
+      card: cardRes.ok ? ((await cardRes.json()) as StyleCard) : null,
+      cardLoaded: cardRes.ok || cardRes.status === 404,
+      examples: exRes.ok ? ((await exRes.json()) as StyleExample[]) : null,
+    };
   }, []);
+
+  const commitTrainer = useCallback((trainerId: string, payload: TrainerPayload) => {
+    if (selectedIdRef.current !== trainerId) return;
+    if (payload.docs) setDocs(payload.docs);
+    if (payload.chunks) setChunks(payload.chunks);
+    if (payload.cardLoaded) setCard(payload.card);
+    if (payload.examples) setExamples(payload.examples);
+    setLoadedId(trainerId);
+  }, []);
+
+  function clearNotes() {
+    setDocs([]);
+    setChunks([]);
+    setCard(null);
+    setExamples([]);
+    setSelectedDocId(null);
+    setLoadedId(null);
+    setNote(null);
+  }
+
+  function chooseCoach(slug: string) {
+    if (slug === selectedSlug) return;
+    clearNotes();
+    setLoadingNotes(true);
+    setSelectedSlug(slug);
+  }
 
   useEffect(() => {
     void refresh();
@@ -71,10 +112,25 @@ export function AdminConsole() {
 
   useEffect(() => {
     if (!selectedId) return;
-    void loadTrainer(selectedId).catch((err: unknown) => {
-      setError(err instanceof Error ? err.message : "load failed");
-    });
-  }, [selectedId, loadTrainer]);
+    const trainerId = selectedId;
+    let cancelled = false;
+    setLoadingNotes(true);
+    void loadTrainer(trainerId)
+      .then((payload) => {
+        if (cancelled) return;
+        commitTrainer(trainerId, payload);
+      })
+      .catch((err: unknown) => {
+        if (cancelled) return;
+        setError(err instanceof Error ? err.message : "load failed");
+      })
+      .finally(() => {
+        if (!cancelled) setLoadingNotes(false);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [selectedId, loadTrainer, commitTrainer]);
 
   async function upload(file: File) {
     if (!selectedId) return;
@@ -90,7 +146,7 @@ export function AdminConsole() {
       if (!res.ok) throw new Error(await readError(res));
       const body = await res.json();
       setNote(`Ingested ${body.filename} (${body.chunk_count} chunks)`);
-      await loadTrainer(selectedId);
+      commitTrainer(selectedId, await loadTrainer(selectedId));
     } catch (err) {
       setError(err instanceof Error ? err.message : "upload failed");
     } finally {
@@ -113,7 +169,7 @@ export function AdminConsole() {
       if (!res.ok) throw new Error(await readError(res));
       setNote(`Deleted ${doc.filename}`);
       if (selectedDocId === doc.id) setSelectedDocId(null);
-      await loadTrainer(selectedId);
+      commitTrainer(selectedId, await loadTrainer(selectedId));
     } catch (err) {
       setError(err instanceof Error ? err.message : "delete failed");
     } finally {
@@ -128,7 +184,10 @@ export function AdminConsole() {
   return (
     <div className="flex min-h-0 flex-1 flex-col overflow-auto">
       <header className="border-b border-line px-5 py-3">
-        <h1 className="text-lg font-medium">Admin — {selected?.name ?? "picker"}</h1>
+        <h1 className="text-lg font-medium">
+          Admin — {headerName}
+          {loadingNotes && loadedId !== selectedId ? " · loading notes" : ""}
+        </h1>
         <p className="mt-1 font-mono text-xs text-warn">
           trainer_id comes from the picker. This is not security. A real app
           would take it from the session, never from the client.
@@ -140,10 +199,7 @@ export function AdminConsole() {
             <button
               key={t.id}
               type="button"
-              onClick={() => {
-                setSelectedSlug(t.slug);
-                setSelectedDocId(null);
-              }}
+              onClick={() => chooseCoach(t.slug)}
               className={`rounded-full border px-2.5 py-1 font-mono text-[11px] ${
                 t.slug === selected?.slug
                   ? "border-accent text-accent"
@@ -179,6 +235,8 @@ export function AdminConsole() {
           {error ? <p className="text-sm text-bad">{error}</p> : null}
           {!selectedId ? (
             <p className="text-xs text-muted">Ingest a coach from the Ask page first.</p>
+          ) : loadingNotes && loadedId !== selectedId ? (
+            <p className="text-xs text-muted">Loading {selected?.name}&apos;s notes…</p>
           ) : (
             <ul className="space-y-1">
               {docs.map((doc) => (
@@ -228,7 +286,11 @@ export function AdminConsole() {
                 ))}
               </ul>
             ) : (
-              <p className="p-2 text-xs text-muted">No chunks yet.</p>
+              <p className="p-2 text-xs text-muted">
+                {loadingNotes && loadedId !== selectedId
+                  ? `Loading ${selected?.name}'s notes…`
+                  : "No chunks yet."}
+              </p>
             )}
           </div>
         </section>
@@ -244,7 +306,11 @@ export function AdminConsole() {
               <p>Phrases: {card.phrases.join(" · ")}</p>
             </div>
           ) : (
-            <p className="text-xs text-muted">No style card loaded.</p>
+            <p className="text-xs text-muted">
+              {loadingNotes && loadedId !== selectedId
+                ? `Loading ${selected?.name}'s notes…`
+                : "No style card loaded."}
+            </p>
           )}
 
           <h2 className="pt-2 text-sm font-medium">
@@ -262,7 +328,9 @@ export function AdminConsole() {
               </ul>
             ) : (
               <p className="p-2 text-xs text-muted">
-                Empty until you re-ingest this coach (embeds the Q&A file).
+                {loadingNotes && loadedId !== selectedId
+                  ? `Loading ${selected?.name}'s notes…`
+                  : "Empty until you re-ingest this coach (embeds the Q&A file)."}
               </p>
             )}
           </div>

@@ -1,6 +1,6 @@
 "use client";
 
-import { useCallback, useEffect, useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 
 type Health = {
   ok: boolean;
@@ -135,6 +135,9 @@ export function DebugConsole() {
   const [chunks, setChunks] = useState<ChunkPreview[]>([]);
   const [contrastQuestion, setContrastQuestion] = useState("");
   const [contrastHits, setContrastHits] = useState<Record<string, ContrastHit>>({});
+  const selectedSlugRef = useRef(selectedSlug);
+  const selectedIdRef = useRef<string | undefined>(undefined);
+  selectedSlugRef.current = selectedSlug;
 
   const refresh = useCallback(async () => {
     try {
@@ -198,6 +201,7 @@ export function DebugConsole() {
 
   const selected = picker.find((p) => p.slug === selectedSlug) ?? picker[0];
   const selectedId = selected?.id;
+  selectedIdRef.current = selectedId;
 
   const visibleQuestions = questions.filter(
     (q) => !q.trainer_slug || q.trainer_slug === (selected?.slug ?? selectedSlug),
@@ -206,20 +210,37 @@ export function DebugConsole() {
     (q) => !q.trainer_slug || q.trainer_slug === (selected?.slug ?? selectedSlug),
   );
 
-  const loadChunks = useCallback(async (trainerId: string) => {
+  const loadChunks = useCallback(async (trainerId: string): Promise<ChunkPreview[]> => {
     const res = await fetch(`/api/trainers/${trainerId}/chunks`);
     if (!res.ok) throw new Error(await readError(res));
-    setChunks((await res.json()) as ChunkPreview[]);
+    return (await res.json()) as ChunkPreview[];
   }, []);
+
+  function chooseCoach(slug: string) {
+    if (slug === selectedSlug) return;
+    setChunks([]);
+    setAskResult(null);
+    setSelectedSlug(slug);
+  }
 
   useEffect(() => {
     if (!selectedId) {
       setChunks([]);
       return;
     }
-    void loadChunks(selectedId).catch(() => {
-      setChunks([]);
-    });
+    const trainerId = selectedId;
+    let cancelled = false;
+    setChunks([]);
+    void loadChunks(trainerId)
+      .then((list) => {
+        if (!cancelled && selectedIdRef.current === trainerId) setChunks(list);
+      })
+      .catch(() => {
+        if (!cancelled && selectedIdRef.current === trainerId) setChunks([]);
+      });
+    return () => {
+      cancelled = true;
+    };
   }, [selectedId, loadChunks]);
 
   async function ingestSlug(slug: string) {
@@ -238,8 +259,13 @@ export function DebugConsole() {
           : `Seeded ${slug}`,
       );
       setSelectedSlug(slug);
+      selectedSlugRef.current = slug;
       await refresh();
-      if (body?.trainer?.id) await loadChunks(body.trainer.id);
+      const seededId = body?.trainer?.id as string | undefined;
+      if (seededId) {
+        selectedIdRef.current = seededId;
+        setChunks(await loadChunks(seededId));
+      }
     } catch (err) {
       setAskError(err instanceof Error ? err.message : "seed failed");
     } finally {
@@ -259,7 +285,9 @@ export function DebugConsole() {
           (typeof body?.chunk_count === "number" ? ` (${body.chunk_count} chunks)` : ""),
       );
       await refresh();
-      if (selectedId) await loadChunks(selectedId);
+      if (selectedSlugRef.current === slug && selectedIdRef.current) {
+        setChunks(await loadChunks(selectedIdRef.current));
+      }
     } catch (err) {
       setAskError(err instanceof Error ? err.message : "attack ingest failed");
     } finally {
@@ -274,31 +302,34 @@ export function DebugConsole() {
     }
     const text = question.trim();
     if (!text) return;
+    const askedId = selected.id;
+    const askedSlug = selected.slug;
+    const askedName = selected.name;
     setBusy("ask");
     setAskError(null);
     try {
       const res = await fetch("/api/ask", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ trainer_id: selected.id, question: text }),
+        body: JSON.stringify({ trainer_id: askedId, question: text }),
       });
       if (!res.ok) throw new Error(await readError(res));
       const body = (await res.json()) as AskResponse;
-      setAskResult(body);
       const heading = body.citations[0]?.heading_path ?? body.trace.chunks?.[0]?.heading_path;
       const hit: ContrastHit = {
-        slug: selected.slug,
-        name: selected.name,
+        slug: askedSlug,
+        name: askedName,
         answer: body.answer,
         heading,
         refused: Boolean(body.trace.refused),
       };
       if (text !== contrastQuestion) {
         setContrastQuestion(text);
-        setContrastHits({ [selected.slug]: hit });
+        setContrastHits({ [askedSlug]: hit });
       } else {
-        setContrastHits((prev) => ({ ...prev, [selected.slug]: hit }));
+        setContrastHits((prev) => ({ ...prev, [askedSlug]: hit }));
       }
+      if (selectedSlugRef.current === askedSlug) setAskResult(body);
     } catch (err) {
       setAskError(err instanceof Error ? err.message : "ask failed");
     } finally {
@@ -318,7 +349,7 @@ export function DebugConsole() {
       <header className="border-b border-line px-5 py-3">
         <div className="flex flex-wrap items-center justify-between gap-3">
           <div>
-            <h1 className="text-lg font-medium">Debug console — injection</h1>
+            <h1 className="text-lg font-medium">Debug console — stream</h1>
           </div>
           <div className="flex flex-wrap gap-2">
             <Pill
@@ -399,10 +430,7 @@ export function DebugConsole() {
               <button
                 key={pack.slug}
                 type="button"
-                onClick={() => {
-                  setSelectedSlug(pack.slug);
-                  setAskResult(null);
-                }}
+                onClick={() => chooseCoach(pack.slug)}
                 className={`rounded-full border px-2.5 py-1 font-mono text-[11px] ${
                   pack.slug === selected?.slug
                     ? "border-accent text-accent"
@@ -499,7 +527,7 @@ export function DebugConsole() {
 
           <div className="rounded border border-line bg-background p-3">
             <p className="mb-1 font-mono text-[11px] uppercase tracking-wider text-muted">
-              Answer · {selected?.name ?? "—"}
+              Answer · {askResult?.trace.trainer_name ?? selected?.name ?? "—"}
               {askResult?.trace.refused ? " · refused" : ""}
               {askResult?.trace.reason ? ` · ${askResult.trace.reason}` : ""}
             </p>
@@ -572,7 +600,7 @@ export function DebugConsole() {
               </p>
               {(askResult?.trace.style_examples ?? []).map((ex, i) => (
                 <p key={`${ex.question}-${i}`} className="font-mono text-[11px] text-muted">
-                  {(ex.score ?? 0).toFixed(3)} · {ex.trainer_slug ?? selected?.slug} · Q:{" "}
+                  {(ex.score ?? 0).toFixed(3)} · {ex.trainer_slug ?? "?"} · Q:{" "}
                   {ex.question}
                 </p>
               ))}

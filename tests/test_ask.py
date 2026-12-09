@@ -1,3 +1,4 @@
+import json
 from unittest.mock import patch
 from uuid import uuid4
 
@@ -129,3 +130,85 @@ def test_answer_without_markers_is_uncited():
     assert body["trace"]["refused"] is False
     assert body["trace"]["chat_called"] is True
     assert body["answer"] == "Fasted cardio is not required."
+
+
+def _sse_events(res) -> list[tuple[str, dict]]:
+    text = b"".join(res.iter_bytes()).decode()
+    events: list[tuple[str, dict]] = []
+    for block in text.split("\n\n"):
+        if not block.strip():
+            continue
+        event = "message"
+        data_lines: list[str] = []
+        for line in block.split("\n"):
+            if line.startswith("event:"):
+                event = line[6:].strip()
+            elif line.startswith("data:"):
+                data_lines.append(line[5:].lstrip())
+        if data_lines:
+            events.append((event, json.loads("\n".join(data_lines))))
+    return events
+
+
+def test_stream_gate_does_not_call_chat():
+    trainer = _trainer()
+    with (
+        patch("app.main.get_settings", _settings),
+        patch("app.main.embed_query", return_value=DENSE),
+        patch("app.retrieval.search") as mock_search,
+        patch("app.retrieval.search_style_examples") as mock_style,
+        patch("app.main.chat_complete") as mock_chat,
+        patch("app.main.chat_stream") as mock_stream,
+    ):
+        mock_search.return_value = SearchResult(
+            chunks=[{**CHUNK, "score": 0.12}],
+            max_score=0.12,
+        )
+        with client.stream(
+            "POST",
+            "/ask/stream",
+            json={"trainer_id": trainer["id"], "question": "Is fasted cardio good?"},
+        ) as res:
+            assert res.status_code == 200, res.text
+            events = _sse_events(res)
+    assert [(kind, body["trace"]["chat_called"], body["trace"]["reason"]) for kind, body in events] == [
+        ("done", False, "score_gate"),
+    ]
+    assert events[0][1]["answer"] == REFUSAL
+    mock_chat.assert_not_called()
+    mock_stream.assert_not_called()
+    mock_style.assert_not_called()
+
+
+def test_stream_in_scope_tokens_then_done_with_citations():
+    trainer = _trainer()
+
+    def _tokens(_messages):
+        yield "Fasted cardio is not required [1]."
+
+    with (
+        patch("app.main.get_settings", _settings),
+        patch("app.main.embed_query", return_value=DENSE),
+        patch("app.retrieval.search") as mock_search,
+        patch("app.retrieval.search_style_examples", return_value=[STYLE]),
+        patch("app.main.chat_complete") as mock_chat,
+        patch("app.main.chat_stream", side_effect=_tokens) as mock_stream,
+    ):
+        mock_search.return_value = SearchResult(chunks=[CHUNK], max_score=0.72)
+        with client.stream(
+            "POST",
+            "/ask/stream",
+            json={"trainer_id": trainer["id"], "question": "Is fasted cardio good?"},
+        ) as res:
+            assert res.status_code == 200, res.text
+            events = _sse_events(res)
+    kinds = [kind for kind, _ in events]
+    assert kinds[0] == "meta"
+    assert "token" in kinds
+    assert kinds[-1] == "done"
+    done = events[-1][1]
+    assert done["trace"]["chat_called"] is True
+    assert done["citations"][0]["heading_path"].endswith("Fasted cardio")
+    assert done["answer"].endswith("[1].")
+    mock_stream.assert_called_once()
+    mock_chat.assert_not_called()

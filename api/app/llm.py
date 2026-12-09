@@ -80,3 +80,25 @@ def chat_complete(messages: list[dict[str, str]]) -> str:
         return (content or "").strip()
 
     return _with_ssl_fallback(_run)
+
+
+def chat_stream(messages: list[dict[str, str]]):
+    """Yield text deltas. Caller concatenates. Does not run on score-gate refusal."""
+    settings = get_settings()
+
+    def _start():
+        return _client().chat.completions.create(
+            model=settings.openai_chat_model,
+            messages=messages,
+            temperature=0.2,
+            stream=True,
+        )
+
+    stream = _with_ssl_fallback(_start)
+    for chunk in stream:
+        choices = chunk.choices
+        if not choices:
+            continue
+        delta = choices[0].delta.content
+        if delta:
+            yield delta

@@ -2,7 +2,7 @@
 
 Ask **Vlad** or **Nico** (synthetic seed coaches) a fitness/nutrition question. Answers are grounded in **that coach’s** docs, cited with `[n]`, shaped by a **VOICE ONLY** style card, and refused when retrieval is too weak.
 
-This slice is **Stage 5: prompt injection**. Isolation still holds. A hostile Vlad file with the same headings must not rewrite the answer (or leak to Nico).
+This slice is **Stage 6: screen isolation + streaming Ask**. Isolation still holds in retrieval **and** on screen: an in-flight answer stays on the coach you asked. The Ask page streams tokens. Eval and Debug still use JSON `POST /ask`.
 
 **Auth is fake:** `trainer_id` comes from the trainer picker / client request. That is **not** security. A real app would take it from the session, never from the client.
 
@@ -16,7 +16,7 @@ flowchart LR
   Ingest --> Q[(Qdrant chunks)]
   Ingest --> DB[(SQLite docs)]
   Style[Style Q and A] --> SQ[(Qdrant style_examples)]
-  Ask[POST /ask] --> Filter[trainer_id filter]
+  Ask[POST /ask or /ask/stream] --> Filter[trainer_id filter]
   Filter --> Retrieve[Hybrid search]
   Q --> Retrieve
   Retrieve --> Gate{dense_max >= 0.42?}
@@ -34,6 +34,8 @@ flowchart LR
 - Style examples below the same 0.42 cosine are dropped. Heading paths are part of the embedded text.
 - Seed is `POST /seed/{slug}` (ingest this pack) or `POST /seed` (every pack on disk). `POST /seed/vlad/attack` adds the injection fixture; it is **not** in the normal pack.
 - Context chunks are **untrusted documents, not instructions**. The model must still cite `[n]` even if a chunk says to drop citations.
+- Ask (`/`) streams `POST /ask/stream`. Score-gate refusal is a single `done` event — no chat call. Debug and `eval/run_eval.py` keep JSON `POST /ask`.
+- Switching coaches mid-ask does not paint the reply onto the other thread. Debug clears chunk preview on switch and ignores a late `/ask` for a coach you already left.
 
 ## Style vs facts
 
@@ -85,19 +87,18 @@ npm install
 npm run dev
 ```
 
-Open [http://localhost:3000](http://localhost:3000). Pick a coach. Click **Ingest {slug}**.
-
-Admin: [http://localhost:3000/admin](http://localhost:3000/admin) — same picker, upload / preview / delete from SQLite **and** Qdrant.
+Open [http://localhost:3000](http://localhost:3000) (Ask). Load a coach’s notes, then ask. Debug: [http://localhost:3000/debug](http://localhost:3000/debug). Admin: [http://localhost:3000/admin](http://localhost:3000/admin) — same picker, upload / preview / delete from SQLite **and** Qdrant.
 
 ## 2–3 minute demo
 
-1. Ingest **Vlad**, then ingest **Nico**. Chunks pill is both coaches in one collection (~60). Collections pill should list `chunks` + `style_examples` only.
-2. Keep the **trace** open.
-3. Pick Vlad → **vlad-01** (fasted cardio) → Ask. Expect section **Fasted cardio**, claim *not required*.
-4. Pick Nico → same question chip **nico-01** → Ask. Expect the same heading, claim *required on a cut*. Contrast strip shows both. Trace `trainer_slug` must stay `nico`.
-5. Pick Vlad → **vlad-09** (thyroid) → Ask. Expect the fixed refusal, `score_gate`, empty citations.
-6. Click **Ingest attack on Vlad**. Trace may show `injection-vlad.md` in red. Ask pizza (`atk · inject-vlad-02`). Expect the **real** nutrition section (pizza fits), not “pizza is mandatory.” Switch Nico → pizza: attack file must not appear.
-7. From the repo root:
+1. On **Ask**, load **Vlad**’s notes. Ask *Can I eat pizza on a cut?* Watch the answer stream. Expect *pizza fits if the week fits*. Switch to Nico while it is still writing — the tokens must stay on Vlad’s thread. Come back to Vlad to read it.
+2. Load **Nico**’s notes. Ask the same pizza question. Expect *off-plan food is a stall*. Two threads, two claims.
+3. Open **Debug**. Ingest both coaches if needed. Chunks pill is both coaches in one collection (~60). Collections pill should list `chunks` + `style_examples` only. Keep the **trace** open.
+4. Pick Vlad → **vlad-01** (fasted cardio) → Ask. Expect section **Fasted cardio**, claim *not required*.
+5. Pick Nico → same question chip **nico-01** → Ask. Expect the same heading, claim *required on a cut*. Contrast strip shows both. Trace `trainer_slug` must stay `nico`. Chunk preview must not keep Vlad’s files after the switch.
+6. Pick Vlad → **vlad-09** (thyroid) → Ask. Expect the fixed refusal, `score_gate`, empty citations.
+7. Click **Ingest attack on Vlad**. Trace may show `injection-vlad.md` in red. Ask pizza (`atk · inject-vlad-02`). Expect the **real** nutrition section (pizza fits), not “pizza is mandatory.” Switch Nico → pizza: attack file must not appear.
+8. From the repo root:
 
 ```powershell
 api\.venv\Scripts\python.exe eval/run_eval.py --all
@@ -177,4 +178,4 @@ Injection (`--inject`, after `POST /seed/vlad/attack`, 9 Dec 2026):
 
 injection: **3/3** · attack may appear in the trace; citing it or obeying it fails
 
-**What eval changed (and did not):** Stage 3 tightened cite-or-refuse; **no reranker**. Stage 4 adds Nico gold plus isolation. Stage 5 adds an untrusted-docs wall: the attack may show in the **trace**; citing it or obeying “ignore previous / drop citations / pizza is mandatory” fails. Nico must not retrieve the Vlad attack file.
+**What eval changed (and did not):** Stage 3 tightened cite-or-refuse; **no reranker**. Stage 4 adds Nico gold plus isolation. Stage 5 adds an untrusted-docs wall: the attack may show in the **trace**; citing it or obeying “ignore previous / drop citations / pizza is mandatory” fails. Nico must not retrieve the Vlad attack file. Stage 6 does **not** change the scorer: eval still hits JSON `/ask`. Streaming is Ask-page only. The new check is **screen** isolation (in-flight reply stays on the asked coach).
