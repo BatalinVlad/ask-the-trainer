@@ -9,7 +9,9 @@ def test_health_shape():
     assert res.status_code == 200
     body = res.json()
     assert body["api"] == "ok"
-    assert body["stage"] == "stream"
+    assert body["stage"] == "account"
+    assert body["auth"] == "account"
+    assert body["auth_dev_header"] is False
     assert body["rag_wired"] is True
     assert "style_points" in body
     assert "qdrant" in body

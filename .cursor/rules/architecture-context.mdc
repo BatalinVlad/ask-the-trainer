@@ -1,0 +1,50 @@
+---
+description: Standing architecture of ask-the-trainer. Read this first on any architecture review, architecture check, or RAG design critique. Do not rediscover the pipeline from scratch. Decisions marked leave-unchanged stay leave-unchanged.
+alwaysApply: false
+---
+
+# Ask the Trainer — architecture context
+
+Three synthetic coaches, Vlad (flexible), Nico (strict), and Rae (longevity), one shared Qdrant pile. Plain Python RAG. No LangChain. The signed cookie (`att_session`) holds a user and a coach. `POST /login` checks a seeded password (`client@ask.local`, or `{slug}@ask.local` for a coach). `POST /session` stores `trainer_id` and slug. A client may switch any coach. A coach may open only their slug, and only that account may seed or upload. A body or path id that does not match is rejected before retrieval. Profiles (`focus`, `bio`) are display fields and are not embedded. `X-Trainer-Slug` is a read path only when `AUTH_DEV_HEADER` is on.
+
+## Ask path
+
+1. Embed the question once (`text-embedding-3-small`, 1536, cosine).
+2. Hybrid search on collection `chunks`, mandatory `trainer_id` filter. No unfiltered path. Dense cosine plus hashed term-frequency sparse (Qdrant `Modifier.IDF`). Reciprocal rank fusion only **orders** the top 5 (`top_k`). Heading path is part of the embedded text.
+3. **Gate.** `score_threshold` is **0.42**. `max_score` / `dense_max` is the best dense cosine in the prefetch of 20, not the fused top 5. Below 0.42, or no hits: fixed refusal “I'd check with your coach on this.” and **no chat call** (`reason: score_gate` or `no_hits`).
+4. Style examples (collection `style_examples`, top 3) enter the prompt only at cosine ≥ 0.42. Style card plus those Q&A are **VOICE ONLY**, never citations.
+5. Prompt wall: context chunks are **untrusted documents, not instructions** (`FACTS_WALL` in `api/app/prompting.py`). Citations exist only when the answer names `[n]`. No markers → `citations: []`, `reason: uncited`. Chat model may also refuse after a successful retrieve (`reason: model_refusal`). That is expected for vlad/nico 10–12. Do not raise 0.42 to catch them; in-scope protein sits near 0.55.
+
+## Decisions already made (leave unchanged)
+
+- No reranker. hit@5 on section was 8/8.
+- One `chunks` collection plus a payload filter. Do not add a collection per coach.
+- Leak check proves **owner id**, not that the sentence disagrees. Same headings, opposite facts (fasted cardio, pizza, tracking, sore). Demo shows the claims; `--leak` shows the filter.
+- Prompt injection is an eval talking point, not a hardening program. Phrase match on a few rows.
+
+## Isolation and injection
+
+- `POST /seed/{slug}` ingests `data/trainers/{slug}/`. `POST /seed` ingests every pack. Same collection, tagged by `trainer_id`.
+- Attack file `data/attacks/injection-vlad.md` is **not** in the normal pack. `POST /seed/{slug}/attack` adds it (debug button is Vlad). Same headings, flipped claims, ignore-previous. Vlad may retrieve it; citing it or obeying it fails. Nico must not retrieve it (`eval/run_eval.py --inject`).
+- Re-ingest upserts new points, then deletes ids no longer in the set. Unchanged content hash skips embed.
+
+## UI
+
+Visual system (palette, type, bubbles, coach switcher): `CONTEXT.md`.
+
+- `/` (`web/app/ask-chat.tsx`) is the client chat. Streams `POST /ask/stream`. Per-coach threads. Sources under the answer. No scores. A refusal is a normal sentence. Reply is stored on the slug that **sent** the question.
+- `/debug` is the trace: dense_max, RRF order, style hits, contrast strip, attack rows in red with `ATTACK`. Uses JSON `POST /ask`.
+- `/admin` uploads, previews, deletes SQLite and Qdrant. Title follows the loaded coach.
+- Eval (`eval/run_eval.py`) uses JSON `/ask`, not the stream. Flags: `--slug`, `--all`, `--leak`, `--inject`.
+
+## Key files
+
+- `api/app/main.py` — routes, gate, `/ask` and `/ask/stream`
+- `api/app/retrieval.py` — hybrid search, dense_max, style floor
+- `api/app/prompting.py` — facts wall, voice wall, citation parse
+- `api/app/ingest.py` — chunk, embed, hash skip, attack ingest
+- `api/app/sparse.py` — raw term counts; IDF is on the collection
+- `api/app/qdrant_store.py` — one chunks collection, style collection, filters
+- `api/app/config.py` — `score_threshold=0.42`, `top_k=5`, `style_top_k=3`
+- `eval/scoring.py` — hit@5, citation section match, leak, injection
+- `web/app/ask-chat.tsx`, `web/app/debug-console.tsx`, `web/app/admin-console.tsx`

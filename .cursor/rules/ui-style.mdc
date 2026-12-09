@@ -1,0 +1,14 @@
+---
+description: Visual system for Ask, Debug, and Admin. Read CONTEXT.md before changing web UI.
+globs: web/**/*.{tsx,css}
+alwaysApply: false
+---
+
+# UI style
+
+Before changing `web/`, follow `CONTEXT.md` at the repo root. That file is the palette, type, spacing, and component notes.
+
+- `/` is the light chat (`theme-ask`). No scores, traces, eval ids, or chunk dumps.
+- `/debug` and `/admin` stay on the dark `:root` tokens. Do not restyle them light.
+- Vlad is blue, Nico is orange, Rae is green, the user bubble is peach. Do not add a fourth coach color.
+- Ask streams `POST /api/ask/stream`. Debug stays on JSON `POST /api/ask`.

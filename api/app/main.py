@@ -5,24 +5,42 @@ from pathlib import Path
 from uuid import UUID
 
 import httpx
-from fastapi import Depends, FastAPI, File, HTTPException, UploadFile
+from fastapi import Depends, FastAPI, File, HTTPException, Request, UploadFile
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import StreamingResponse
 from pydantic import BaseModel, Field
 from sqlmodel import Session, select
+from starlette.middleware.sessions import SessionMiddleware
 
 from app import ingest, prompting, retrieval
+from app.accounts import register_demo_users, verify_password
+from app.auth import (
+    AUTH_NOTE,
+    active_trainer,
+    bind_session,
+    bind_user,
+    clear_coach,
+    me_payload,
+    require_coach,
+    require_same_trainer,
+    require_session_slug,
+    require_user,
+    session_payload,
+)
 from app.config import get_settings
-from app.db import Document, StyleCard, StyleExample, Trainer, get_session, init_db
+from app.db import Document, StyleCard, StyleExample, Trainer, User, engine, get_session, init_db
 from app.llm import REFUSAL, chat_complete, chat_stream, embed_query
 from app.qdrant_store import STYLE_COLLECTION, ensure_collection, points_count
 
-STAGE = "stream"
+STAGE = "account"
 
 
 @asynccontextmanager
 async def lifespan(_app: FastAPI):
     init_db()
+    with Session(engine) as db:
+        ingest.register_pack_trainers(db)
+        register_demo_users(db)
     try:
         ensure_collection()
     except Exception:
@@ -30,18 +48,36 @@ async def lifespan(_app: FastAPI):
     yield
 
 
-app = FastAPI(title="Ask the Trainer", version="0.6.0", lifespan=lifespan)
+app = FastAPI(title="Ask the Trainer", version="0.8.0", lifespan=lifespan)
+# Added last so CORS stays outermost. The cookie holds the user and the coach.
+app.add_middleware(
+    SessionMiddleware,
+    secret_key=get_settings().session_secret,
+    session_cookie="att_session",
+    same_site="lax",
+    https_only=False,
+)
 app.add_middleware(
     CORSMiddleware,
     allow_origins=[o.strip() for o in get_settings().cors_origins.split(",") if o.strip()],
+    allow_credentials=True,
     allow_methods=["*"],
     allow_headers=["*"],
 )
 
 
 class AskBody(BaseModel):
-    trainer_id: UUID
+    trainer_id: UUID | None = None
     question: str = Field(min_length=1)
+
+
+class SessionBody(BaseModel):
+    slug: str = Field(min_length=1)
+
+
+class LoginBody(BaseModel):
+    email: str = Field(min_length=3)
+    password: str = Field(min_length=1)
 
 
 class TrainerCreate(BaseModel):
@@ -93,13 +129,6 @@ def _require_openai() -> None:
         )
 
 
-def _trainer_or_404(session: Session, trainer_id: UUID) -> Trainer:
-    trainer = session.get(Trainer, trainer_id)
-    if trainer is None:
-        raise HTTPException(status_code=404, detail="trainer not found")
-    return trainer
-
-
 def _style_card_payload(card: StyleCard | None) -> dict | None:
     if card is None:
         return None
@@ -129,20 +158,30 @@ class PreparedAsk:
     refuse_reason: str | None
 
 
-def _prepare_ask(body: AskBody, session: Session) -> PreparedAsk:
-    trainer = _trainer_or_404(session, body.trainer_id)
+def _coach_for_ask(body: AskBody, request: Request, session: Session) -> Trainer:
+    """Session wins. A body id that disagrees is rejected before retrieval."""
+    trainer = active_trainer(request, session)
+    if body.trainer_id is not None and body.trainer_id != trainer.id:
+        raise HTTPException(
+            status_code=403,
+            detail="trainer_id does not match the session",
+        )
+    return trainer
+
+
+def _prepare_ask(trainer: Trainer, question: str, session: Session) -> PreparedAsk:
     settings = get_settings()
-    query_dense = embed_query(body.question)
+    query_dense = embed_query(question)
     result = retrieval.search(
         trainer_id=trainer.id,
-        question=body.question,
+        question=question,
         query_dense=query_dense,
     )
     if not result.chunks or result.max_score < settings.score_threshold:
         return PreparedAsk(
             trainer_slug=trainer.slug,
             trainer_name=trainer.name,
-            question=body.question,
+            question=question,
             result=result,
             threshold=settings.score_threshold,
             style_examples=_empty_style_trace(),
@@ -155,7 +194,7 @@ def _prepare_ask(body: AskBody, session: Session) -> PreparedAsk:
     try:
         style_examples = retrieval.search_style_examples(
             trainer_id=trainer.id,
-            question=body.question,
+            question=question,
             query_dense=query_dense,
         )
     except Exception as exc:
@@ -164,7 +203,7 @@ def _prepare_ask(body: AskBody, session: Session) -> PreparedAsk:
 
     card = session.exec(select(StyleCard).where(StyleCard.trainer_id == trainer.id)).first()
     messages = prompting.build_messages(
-        body.question,
+        question,
         result.chunks,
         trainer_name=trainer.name,
         style_card=_style_card_payload(card),
@@ -173,7 +212,7 @@ def _prepare_ask(body: AskBody, session: Session) -> PreparedAsk:
     return PreparedAsk(
         trainer_slug=trainer.slug,
         trainer_name=trainer.name,
-        question=body.question,
+        question=question,
         result=result,
         threshold=settings.score_threshold,
         style_examples=style_examples,
@@ -241,20 +280,92 @@ def health():
             "path": str(sqlite_path),
             "exists": sqlite_path.exists(),
         },
+        "auth": "account",
+        "auth_dev_header": settings.auth_dev_header,
     }
+
+
+@app.post("/login")
+def login(
+    body: LoginBody,
+    request: Request,
+    session: Session = Depends(get_session),
+):
+    """Prove the human. A coach login also binds that trainer. No retrieval."""
+    email = body.email.strip().lower()
+    user = session.exec(select(User).where(User.email == email)).first()
+    if user is None or not verify_password(body.password, user.password_hash):
+        raise HTTPException(status_code=401, detail="login required")
+    bind_user(request, user)
+    if user.role == "coach" and user.trainer_id is not None:
+        trainer = session.get(Trainer, user.trainer_id)
+        if trainer is None:
+            clear_coach(request)
+        else:
+            bind_session(request, trainer)
+    else:
+        clear_coach(request)
+    return me_payload(request, user)
+
+
+@app.get("/me")
+def read_me(request: Request, session: Session = Depends(get_session)):
+    user = require_user(request, session)
+    return me_payload(request, user)
+
+
+@app.post("/session")
+def open_session(
+    body: SessionBody,
+    request: Request,
+    session: Session = Depends(get_session),
+):
+    """Switch coach. Requires a signed-in user. Does not search."""
+    user = require_user(request, session)
+    trainer = session.exec(select(Trainer).where(Trainer.slug == body.slug)).first()
+    if trainer is None:
+        raise HTTPException(status_code=404, detail="trainer not found")
+    if user.role == "coach" and user.trainer_id != trainer.id:
+        raise HTTPException(status_code=403, detail="coach cannot open another coach")
+    bind_session(request, trainer)
+    return session_payload(trainer)
+
+
+@app.get("/session")
+def read_session(request: Request, session: Session = Depends(get_session)):
+    return session_payload(active_trainer(request, session))
+
+
+@app.delete("/session")
+def close_session(request: Request):
+    request.session.clear()
+    return {"ok": True}
 
 
 @app.get("/trainers")
 def list_trainers(session: Session = Depends(get_session)):
     trainers = session.exec(select(Trainer)).all()
     return [
-        {"id": t.id, "slug": t.slug, "name": t.name, "created_at": t.created_at}
+        {
+            "id": t.id,
+            "slug": t.slug,
+            "name": t.name,
+            "focus": t.focus,
+            "bio": t.bio,
+            "created_at": t.created_at,
+        }
         for t in trainers
     ]
 
 
 @app.post("/trainers")
-def create_trainer(body: TrainerCreate, session: Session = Depends(get_session)):
+def create_trainer(
+    body: TrainerCreate,
+    request: Request,
+    session: Session = Depends(get_session),
+):
+    trainer = active_trainer(request, session)
+    require_coach(request, session, trainer)
     existing = session.exec(select(Trainer).where(Trainer.slug == body.slug)).first()
     if existing:
         raise HTTPException(status_code=409, detail="slug already exists")
@@ -266,8 +377,12 @@ def create_trainer(body: TrainerCreate, session: Session = Depends(get_session))
 
 
 @app.get("/trainers/{trainer_id}/style-card")
-def get_style_card(trainer_id: UUID, session: Session = Depends(get_session)):
-    trainer = _trainer_or_404(session, trainer_id)
+def get_style_card(
+    trainer_id: UUID,
+    request: Request,
+    session: Session = Depends(get_session),
+):
+    trainer = require_same_trainer(request, session, trainer_id)
     card = session.exec(select(StyleCard).where(StyleCard.trainer_id == trainer.id)).first()
     payload = _style_card_payload(card)
     if payload is None:
@@ -298,45 +413,49 @@ def _seed_slugs(slugs: list[str], session: Session) -> dict:
     return {
         "trainers": [row["trainer"] for row in results],
         "results": results,
-        "auth_note": "trainer_id comes from the client picker. This is not security.",
+        "auth_note": AUTH_NOTE,
     }
 
 
 @app.post("/seed")
-def seed_all(session: Session = Depends(get_session)):
-    """Ingest every pack under data/trainers/ (one collection, tagged by trainer_id)."""
-    return _seed_slugs([p["slug"] for p in ingest.list_seed_packs()], session)
+def seed_all(request: Request, session: Session = Depends(get_session)):
+    """Ingest the session coach's pack. Other coaches are not written."""
+    trainer = active_trainer(request, session)
+    require_coach(request, session, trainer)
+    return _seed_slugs([trainer.slug], session)
 
 
 @app.post("/seed/{slug}")
-def seed_slug(slug: str, session: Session = Depends(get_session)):
-    """Ingest this pack (docs + style). Same collection, tagged with trainer_id."""
-    return _seed_slugs([slug], session)
+def seed_slug(slug: str, request: Request, session: Session = Depends(get_session)):
+    """Ingest this pack only when it is the session coach."""
+    trainer = require_session_slug(request, session, slug)
+    require_coach(request, session, trainer)
+    return _seed_slugs([trainer.slug], session)
 
 
 @app.post("/seed/{slug}/attack")
-def seed_attack(slug: str, session: Session = Depends(get_session)):
-    """Ingest the SYNTHETIC injection fixture onto this coach. Not part of normal seed."""
+def seed_attack(slug: str, request: Request, session: Session = Depends(get_session)):
+    """Ingest the synthetic injection fixture onto the session coach."""
+    trainer = require_session_slug(request, session, slug)
+    require_coach(request, session, trainer)
     _require_openai()
-    trainer = session.exec(select(Trainer).where(Trainer.slug == slug)).first()
-    if trainer is None:
-        raise HTTPException(
-            status_code=404,
-            detail=f"no trainer slug={slug!r}. Ingest the pack first.",
-        )
     try:
         result = ingest.ingest_attack(session, trainer)
     except FileNotFoundError as exc:
         raise HTTPException(status_code=404, detail=str(exc)) from exc
     except Exception as exc:
         raise HTTPException(status_code=502, detail=f"attack ingest failed: {exc}") from exc
-    result["auth_note"] = "trainer_id comes from the client picker. This is not security."
+    result["auth_note"] = AUTH_NOTE
     return result
 
 
 @app.get("/trainers/{trainer_id}/documents")
-def list_documents(trainer_id: UUID, session: Session = Depends(get_session)):
-    trainer = _trainer_or_404(session, trainer_id)
+def list_documents(
+    trainer_id: UUID,
+    request: Request,
+    session: Session = Depends(get_session),
+):
+    trainer = require_same_trainer(request, session, trainer_id)
     docs = session.exec(select(Document).where(Document.trainer_id == trainer.id)).all()
     return [
         {
@@ -352,11 +471,13 @@ def list_documents(trainer_id: UUID, session: Session = Depends(get_session)):
 @app.post("/trainers/{trainer_id}/documents")
 async def upload_document(
     trainer_id: UUID,
+    request: Request,
     file: UploadFile = File(...),
     session: Session = Depends(get_session),
 ):
+    trainer = require_same_trainer(request, session, trainer_id)
+    require_coach(request, session, trainer)
     _require_openai()
-    trainer = _trainer_or_404(session, trainer_id)
     filename = file.filename or "upload.md"
     data = await file.read()
     try:
@@ -371,9 +492,11 @@ async def upload_document(
 def delete_document(
     trainer_id: UUID,
     doc_id: UUID,
+    request: Request,
     session: Session = Depends(get_session),
 ):
-    trainer = _trainer_or_404(session, trainer_id)
+    trainer = require_same_trainer(request, session, trainer_id)
+    require_coach(request, session, trainer)
     try:
         return ingest.delete_document(session, trainer, doc_id)
     except KeyError:
@@ -385,10 +508,11 @@ def delete_document(
 @app.get("/trainers/{trainer_id}/chunks")
 def trainer_chunks(
     trainer_id: UUID,
+    request: Request,
     doc_id: UUID | None = None,
     session: Session = Depends(get_session),
 ):
-    _trainer_or_404(session, trainer_id)
+    require_same_trainer(request, session, trainer_id)
     try:
         return retrieval.list_chunks(trainer_id=trainer_id, doc_id=doc_id)
     except Exception as exc:
@@ -396,8 +520,12 @@ def trainer_chunks(
 
 
 @app.get("/trainers/{trainer_id}/examples")
-def list_examples(trainer_id: UUID, session: Session = Depends(get_session)):
-    trainer = _trainer_or_404(session, trainer_id)
+def list_examples(
+    trainer_id: UUID,
+    request: Request,
+    session: Session = Depends(get_session),
+):
+    trainer = require_same_trainer(request, session, trainer_id)
     rows = session.exec(select(StyleExample).where(StyleExample.trainer_id == trainer.id)).all()
     return [
         {"id": r.id, "question": r.question, "answer": r.answer}
@@ -409,10 +537,12 @@ def list_examples(trainer_id: UUID, session: Session = Depends(get_session)):
 def add_example(
     trainer_id: UUID,
     body: ExampleBody,
+    request: Request,
     session: Session = Depends(get_session),
 ):
+    trainer = require_same_trainer(request, session, trainer_id)
+    require_coach(request, session, trainer)
     _require_openai()
-    trainer = _trainer_or_404(session, trainer_id)
     try:
         return ingest.ingest_style_examples(
             session,
@@ -446,11 +576,12 @@ def eval_inject():
 
 
 @app.post("/ask")
-def ask(body: AskBody, session: Session = Depends(get_session)):
+def ask(body: AskBody, request: Request, session: Session = Depends(get_session)):
     """JSON ask. Eval and Debug use this. The Ask page uses /ask/stream."""
+    trainer = _coach_for_ask(body, request, session)
     _require_openai()
     try:
-        prep = _prepare_ask(body, session)
+        prep = _prepare_ask(trainer, body.question, session)
     except HTTPException:
         raise
     except Exception as exc:
@@ -467,14 +598,15 @@ def ask(body: AskBody, session: Session = Depends(get_session)):
 
 
 @app.post("/ask/stream")
-def ask_stream(body: AskBody, session: Session = Depends(get_session)):
+def ask_stream(body: AskBody, request: Request, session: Session = Depends(get_session)):
     """SSE: token events, then a done event with the same JSON shape as POST /ask.
 
     Score-gate refusal emits only `done` — the chat model is not called.
     """
+    trainer = _coach_for_ask(body, request, session)
     _require_openai()
     try:
-        prep = _prepare_ask(body, session)
+        prep = _prepare_ask(trainer, body.question, session)
     except HTTPException:
         raise
     except Exception as exc:

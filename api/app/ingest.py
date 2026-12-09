@@ -353,6 +353,32 @@ def _load_style_card(session: Session, trainer: Trainer) -> bool:
     return True
 
 
+def apply_pack_profile(trainer: Trainer) -> None:
+    """Display fields only. profile.json is not a document and is not embedded."""
+    path = pack_dir(trainer.slug) / "profile.json"
+    if not path.exists():
+        return
+    payload = json.loads(path.read_text(encoding="utf-8"))
+    focus = payload.get("focus")
+    bio = payload.get("bio")
+    if isinstance(focus, str):
+        trainer.focus = focus
+    if isinstance(bio, str):
+        trainer.bio = bio
+
+
+def register_pack_trainers(session: Session) -> None:
+    """Insert pack rows so a session can name them. Does not embed."""
+    for pack in list_seed_packs():
+        trainer = session.exec(select(Trainer).where(Trainer.slug == pack["slug"])).first()
+        if trainer is None:
+            trainer = Trainer(name=pack["name"], slug=pack["slug"])
+            session.add(trainer)
+        apply_pack_profile(trainer)
+        session.add(trainer)
+    session.commit()
+
+
 def seed_trainer(session: Session, slug: str) -> dict:
     packs = {item["slug"]: item for item in list_seed_packs()}
     if slug not in packs:
@@ -370,6 +396,10 @@ def seed_trainer(session: Session, slug: str) -> dict:
         session.add(trainer)
         session.commit()
 
+    apply_pack_profile(trainer)
+    session.add(trainer)
+    session.commit()
+
     style_card_loaded = _load_style_card(session, trainer)
     docs_dir = pack_dir(slug) / "docs"
     doc_files = sorted(p.name for p in docs_dir.glob("*.md")) if docs_dir.exists() else []
@@ -382,5 +412,5 @@ def seed_trainer(session: Session, slug: str) -> dict:
         "doc_files": doc_files,
         "ingest": ingest_result,
         "style_examples": style_result,
-        "auth_note": "trainer_id comes from the client picker. This is not security.",
+        "auth_note": "trainer_id comes from the signed session, not the client.",
     }

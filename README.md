@@ -1,12 +1,12 @@
 # Ask the Trainer
 
-Ask **Vlad** or **Nico** (synthetic seed coaches) a fitness/nutrition question. Answers are grounded in **that coach’s** docs, cited with `[n]`, shaped by a **VOICE ONLY** style card, and refused when retrieval is too weak.
+Ask **Vlad**, **Nico**, or **Rae** (synthetic seed coaches) a fitness/nutrition question. Answers are grounded in **that coach’s** docs, cited with `[n]`, shaped by a **VOICE ONLY** style card, and refused when retrieval is too weak.
 
-This slice is **Stage 6: screen isolation + streaming Ask**. Isolation still holds in retrieval **and** on screen: an in-flight answer stays on the coach you asked. The Ask page streams tokens. Eval and Debug still use JSON `POST /ask`.
+This slice is **Stage 8: local accounts and coach profiles**. Isolation still holds in retrieval **and** on screen: an in-flight answer stays on the coach you asked. The Ask page streams tokens. Eval and Debug still use JSON `POST /ask`.
 
-**Auth is fake:** `trainer_id` comes from the trainer picker / client request. That is **not** security. A real app would take it from the session, never from the client.
+**Auth is a signed session cookie** (`att_session`) with a human and a coach. `POST /login` checks a seeded password. `POST /session` then stores `trainer_id`. A client (`client@ask.local`) can ask any coach. A coach login (`vlad@ask.local`, `nico@ask.local`, `rae@ask.local`) can open only that coach, and only that account can seed or upload. The shared password is `DEMO_PASSWORD` (default `ask-the-trainer`). Profiles (`focus`, `bio`) show on Ask and are not embedded. `X-Trainer-Slug` is a read path only when `AUTH_DEV_HEADER` is set. Eval logs in as `{slug}@ask.local`, then `POST /session`.
 
-Plan: [PLAN.md](PLAN.md). Packs: [data/trainers/vlad](data/trainers/vlad), [data/trainers/nico](data/trainers/nico). Attack: [data/attacks](data/attacks). Questions: [eval/questions.jsonl](eval/questions.jsonl).
+Plan: [PLAN.md](PLAN.md). Packs: [data/trainers/vlad](data/trainers/vlad), [data/trainers/nico](data/trainers/nico), [data/trainers/rae](data/trainers/rae). Attack: [data/attacks](data/attacks). Questions: [eval/questions.jsonl](eval/questions.jsonl).
 
 ## Architecture
 
@@ -32,10 +32,11 @@ flowchart LR
 - Below 0.42 → fixed *“I'd check with your coach on this.”* and **no** chat call.
 - Citations stay empty unless the answer names `[n]`. Trace reason is `uncited` in that case.
 - Style examples below the same 0.42 cosine are dropped. Heading paths are part of the embedded text.
-- Seed is `POST /seed/{slug}` (ingest this pack) or `POST /seed` (every pack on disk). `POST /seed/vlad/attack` adds the injection fixture; it is **not** in the normal pack.
+- Seed writes the **session coach** only, and only for that coach's account. `POST /login` as `{slug}@ask.local`, then `POST /session`, then `POST /seed/{slug}` or `POST /seed`. A logged-out call is 401. A client, or a different coach, is 403 before any embed. `POST /seed/vlad/attack` adds the injection fixture while the session is Vlad; it is **not** in the normal pack. Pack rows are registered at startup so the session can name them; that step does not embed.
 - Context chunks are **untrusted documents, not instructions**. The model must still cite `[n]` even if a chunk says to drop citations.
 - Ask (`/`) streams `POST /ask/stream`. Score-gate refusal is a single `done` event — no chat call. Debug and `eval/run_eval.py` keep JSON `POST /ask`.
 - Switching coaches mid-ask does not paint the reply onto the other thread. Debug clears chunk preview on switch and ignores a late `/ask` for a coach you already left.
+- The coach id is the session cookie. A `trainer_id` in the body that does not match is rejected before retrieval. Logged-out `/ask` does not search.
 
 ## Style vs facts
 
@@ -45,14 +46,14 @@ Style card + few-shot Q&A change **how** the selected coach sounds. They are lab
 
 `trainer_id` is on every point and every query. Adding a coach is: drop a folder under `data/trainers/{slug}/`, ingest that slug, pick them in the UI. Not a new collection, not a rewrite.
 
-Nico **disagrees on facts**, not only tone:
+Nico and Rae **disagree on facts**, not only tone:
 
-| Question | Vlad | Nico |
-| --- | --- | --- |
-| Fasted cardio? | Not required. Fed is usually better. | Required on a cut. Morning fasted is the default. |
-| Pizza on a cut? | Yes if the week fits. | No. Off-plan food is a stall. |
-| Tracking? | 2–4 weeks, then loosen. | Weigh everything until the cut ends. |
-| Sore — train? | DOMS is not a rest day. | Skip the body part. Rest is recovery. |
+| Question | Vlad | Nico | Rae |
+| --- | --- | --- | --- |
+| Fasted cardio? | Not required. Fed is usually better. | Required on a cut. Morning fasted is the default. | Walk after breakfast. Fasted cardio is not the plan. |
+| Pizza on a cut? | Yes if the week fits. | No. Off-plan food is a stall. | One social meal, then the plate. Not weekly, not banned. |
+| Tracking? | 2–4 weeks, then loosen. | Weigh everything until the cut ends. | Protein and steps, not every gram. |
+| Sore — train? | DOMS is not a rest day. | Skip the body part. Rest is recovery. | A lighter day, not a hero day and not a skipped day. |
 
 Same section titles (`Fasted cardio`, `Eating out and pizza`, …) so eval still matches **section**. If a Vlad answer cites Nico’s heading, isolation failed.
 
@@ -87,11 +88,11 @@ npm install
 npm run dev
 ```
 
-Open [http://localhost:3000](http://localhost:3000) (Ask). Load a coach’s notes, then ask. Debug: [http://localhost:3000/debug](http://localhost:3000/debug). Admin: [http://localhost:3000/admin](http://localhost:3000/admin) — same picker, upload / preview / delete from SQLite **and** Qdrant.
+Open [http://localhost:3000](http://localhost:3000). Sign in on `/login` (demo password `ask-the-trainer`). A client loads a coach’s notes from Ask only after that coach has seeded them; the coach account uses **Load notes** or Admin. Debug: [http://localhost:3000/debug](http://localhost:3000/debug). Admin: [http://localhost:3000/admin](http://localhost:3000/admin) — coach login, upload / preview / delete from SQLite **and** Qdrant.
 
 ## 2–3 minute demo
 
-1. On **Ask**, load **Vlad**’s notes. Ask *Can I eat pizza on a cut?* Watch the answer stream. Expect *pizza fits if the week fits*. Switch to Nico while it is still writing — the tokens must stay on Vlad’s thread. Come back to Vlad to read it.
+1. Sign in as `client@ask.local`. On **Ask**, Vlad’s focus and bio sit on the chip. Ask *Can I eat pizza on a cut?* (load his notes first from the Vlad coach login if they are empty). Watch the answer stream. Expect *pizza fits if the week fits*. Switch to Nico while it is still writing — the tokens must stay on Vlad’s thread. Come back to Vlad to read it.
 2. Load **Nico**’s notes. Ask the same pizza question. Expect *off-plan food is a stall*. Two threads, two claims.
 3. Open **Debug**. Ingest both coaches if needed. Chunks pill is both coaches in one collection (~60). Collections pill should list `chunks` + `style_examples` only. Keep the **trace** open.
 4. Pick Vlad → **vlad-01** (fasted cardio) → Ask. Expect section **Fasted cardio**, claim *not required*.
@@ -104,7 +105,7 @@ Open [http://localhost:3000](http://localhost:3000) (Ask). Load a coach’s note
 api\.venv\Scripts\python.exe eval/run_eval.py --all
 ```
 
-Or separately: `--slug vlad`, `--slug nico`, `--leak`, `--inject`.
+Or separately: `--slug vlad`, `--slug nico`, `--slug rae`, `--leak`, `--inject`. `--all` and `--leak` include Rae. The tables below are the last recorded Vlad and Nico runs. Rae’s rows are in `eval/questions.jsonl` and print when you run the script.
 
 ## Eval
 
@@ -166,7 +167,7 @@ Leak (`--leak`, same four contrast questions, both coaches):
 | leak-vlad-05 | vlad | yes | 0 | 0 | yes |
 | leak-nico-05 | nico | yes | 0 | 0 | yes |
 
-isolation: **8/8** · one `chunks` collection + `trainer_id` filter
+isolation: **8/8** on that run · the script now also asks Rae the same four questions (12 checks) · one `chunks` collection + `trainer_id` filter
 
 Injection (`--inject`, after `POST /seed/vlad/attack`, 9 Dec 2026):
 

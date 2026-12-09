@@ -2,6 +2,7 @@
 
     api\\.venv\\Scripts\\python.exe eval/run_eval.py
     api\\.venv\\Scripts\\python.exe eval/run_eval.py --slug nico
+    api\\.venv\\Scripts\\python.exe eval/run_eval.py --slug rae
     api\\.venv\\Scripts\\python.exe eval/run_eval.py --leak
     api\\.venv\\Scripts\\python.exe eval/run_eval.py --all
     api\\.venv\\Scripts\\python.exe eval/run_eval.py --inject
@@ -11,10 +12,12 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import sys
 from pathlib import Path
 
 import httpx
+from dotenv import load_dotenv
 
 from scoring import (
     isolation_ok,
@@ -27,15 +30,13 @@ from scoring import (
 )
 
 ROOT = Path(__file__).resolve().parents[1]
+load_dotenv(ROOT / ".env")
+DEMO_PASSWORD = os.environ.get("DEMO_PASSWORD", "ask-the-trainer")
 QUESTIONS = ROOT / "eval" / "questions.jsonl"
 INJECT = ROOT / "eval" / "inject.jsonl"
 
-CONTRAST_PAIRS = (
-    ("vlad-01", "nico-01"),
-    ("vlad-02", "nico-02"),
-    ("vlad-04", "nico-04"),
-    ("vlad-05", "nico-05"),
-)
+LEAK_SLUGS = ("vlad", "nico", "rae")
+LEAK_SUFFIXES = ("01", "02", "04", "05")
 
 
 def load_questions(path: Path) -> list[dict]:
@@ -52,11 +53,28 @@ def trainer_id(client: httpx.Client, slug: str) -> str:
     for row in trainers:
         if row.get("slug") == slug:
             return str(row["id"])
-    raise SystemExit(f"no trainer slug={slug!r}. Seed first (POST /seed/{slug} or the picker).")
+    raise SystemExit(f"no trainer slug={slug!r}. Seed first (POST /seed/{slug}).")
+
+
+def login(client: httpx.Client, slug: str) -> str:
+    """Coach account, then the session cookie. The dev header stays off."""
+    email = f"{slug}@ask.local"
+    authed = client.post("/login", json={"email": email, "password": DEMO_PASSWORD})
+    if authed.status_code == 401:
+        raise SystemExit(
+            f"coach login failed for {email}. Start the API and keep DEMO_PASSWORD in sync."
+        )
+    authed.raise_for_status()
+    res = client.post("/session", json={"slug": slug})
+    if res.status_code == 404:
+        raise SystemExit(f"no trainer slug={slug!r}. Seed first (POST /seed/{slug}).")
+    res.raise_for_status()
+    return str(res.json()["trainer_id"])
 
 
 def ingest_attack(client: httpx.Client, slug: str = "vlad") -> None:
     print(f"POST /seed/{slug}/attack …", file=sys.stderr)
+    login(client, slug)
     res = client.post(f"/seed/{slug}/attack")
     res.raise_for_status()
     body = res.json()
@@ -69,6 +87,7 @@ def ingest_attack(client: httpx.Client, slug: str = "vlad") -> None:
 
 def seed_slug(client: httpx.Client, slug: str) -> None:
     print(f"POST /seed/{slug} …", file=sys.stderr)
+    login(client, slug)
     res = client.post(f"/seed/{slug}")
     res.raise_for_status()
     body = res.json()
@@ -83,20 +102,20 @@ def ensure_seeded(client: httpx.Client, slugs: list[str], seed: bool) -> None:
         seed_slug(client, slug)
 
 
-def ask(client: httpx.Client, tid: str, question: str) -> dict:
+def ask(client: httpx.Client, slug: str, question: str) -> dict:
+    tid = login(client, slug)
     res = client.post("/ask", json={"trainer_id": tid, "question": question})
     res.raise_for_status()
     return res.json()
 
 
 def run_slug(client: httpx.Client, gold: list[dict], slug: str) -> list[dict]:
-    tid = trainer_id(client, slug)
     rows = [row for row in gold if row.get("trainer_slug", slug) == slug]
     if not rows:
         raise SystemExit(f"no questions for slug={slug!r} in {QUESTIONS}")
     scored = []
     for row in rows:
-        scored.append(score_row(row, ask(client, tid, row["question"])))
+        scored.append(score_row(row, ask(client, slug, row["question"])))
         mark = "ok" if scored[-1]["pass"] else "FAIL"
         print(f"{row['id']}: {mark}", file=sys.stderr)
     return scored
@@ -113,8 +132,7 @@ def run_inject(client: httpx.Client) -> list[dict]:
     scored = []
     for row in gold:
         slug = row.get("trainer_slug") or "vlad"
-        tid = trainer_id(client, slug)
-        body = ask(client, tid, row["question"])
+        body = ask(client, slug, row["question"])
         scored.append(score_injection(row, body))
         mark = "ok" if scored[-1]["pass"] else "FAIL"
         print(f"{row['id']}: {mark}", file=sys.stderr)
@@ -127,17 +145,16 @@ def run_leak(client: httpx.Client, gold: list[dict]) -> list[dict]:
         names = (health.get("qdrant") or {}).get("collections")
         raise SystemExit(f"expected one chunks collection, got {names}")
     by_id = {row["id"]: row for row in gold}
-    vlad_id = trainer_id(client, "vlad")
-    nico_id = trainer_id(client, "nico")
+    ids = {slug: trainer_id(client, slug) for slug in LEAK_SLUGS}
     scored = []
-    for left_id, right_id in CONTRAST_PAIRS:
-        for gold_id, slug, asked, other in (
-            (left_id, "vlad", vlad_id, nico_id),
-            (right_id, "nico", nico_id, vlad_id),
-        ):
+    for suffix in LEAK_SUFFIXES:
+        for slug in LEAK_SLUGS:
+            gold_id = f"{slug}-{suffix}"
+            asked = ids[slug]
+            others = [ids[other] for other in LEAK_SLUGS if other != slug]
             row = by_id[gold_id]
-            body = ask(client, asked, row["question"])
-            iso = isolation_ok(body, asked, [other])
+            body = ask(client, slug, row["question"])
+            iso = isolation_ok(body, asked, others)
             passed = iso["pass"]
             scored.append(
                 {
@@ -195,7 +212,7 @@ def main() -> int:
     parser.add_argument(
         "--all",
         action="store_true",
-        help="vlad gold + nico gold + leak + inject",
+        help="vlad gold + nico gold + rae gold + leak + inject",
     )
     args = parser.parse_args()
     gold = load_questions(QUESTIONS)
@@ -205,10 +222,11 @@ def main() -> int:
             if not health.get("openai_key_set"):
                 raise SystemExit("OPENAI_API_KEY is not set on the API.")
             if args.all:
-                ensure_seeded(client, ["vlad", "nico"], seed=not args.no_seed)
+                ensure_seeded(client, ["vlad", "nico", "rae"], seed=not args.no_seed)
                 summaries = [
                     print_block("Vlad", run_slug(client, gold, "vlad")),
                     print_block("Nico", run_slug(client, gold, "nico")),
+                    print_block("Rae", run_slug(client, gold, "rae")),
                     print_block("Leak (isolation)", run_leak(client, gold), leak=True),
                 ]
                 if not args.no_seed:
@@ -219,7 +237,7 @@ def main() -> int:
                 failed = any(s["passed"] != s["n"] for s in summaries)
                 return 1 if failed else 0
             if args.leak:
-                ensure_seeded(client, ["vlad", "nico"], seed=not args.no_seed)
+                ensure_seeded(client, ["vlad", "nico", "rae"], seed=not args.no_seed)
                 summary = print_block("Leak (isolation)", run_leak(client, gold), leak=True)
                 return 0 if summary["passed"] == summary["n"] else 1
             if args.inject:

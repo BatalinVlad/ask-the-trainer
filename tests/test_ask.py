@@ -3,12 +3,15 @@ from unittest.mock import patch
 from uuid import uuid4
 
 from fastapi.testclient import TestClient
+from sqlmodel import Session
 
 from app.config import Settings
+from app.db import Trainer, engine
 from app.llm import REFUSAL
 from app.main import app
 from app.prompting import VOICE_WALL
 from app.retrieval import SearchResult
+from helpers import login_coach
 
 client = TestClient(app)
 
@@ -41,13 +44,21 @@ def _settings() -> Settings:
 
 def _trainer() -> dict:
     slug = f"t-{uuid4().hex[:8]}"
-    res = client.post("/trainers", json={"name": "Test", "slug": slug})
-    assert res.status_code == 200, res.text
-    return res.json()
+    with Session(engine) as db:
+        trainer = Trainer(name="Test", slug=slug)
+        db.add(trainer)
+        db.commit()
+        db.refresh(trainer)
+        return {"id": str(trainer.id), "slug": trainer.slug, "name": trainer.name}
+
+
+def _login(trainer: dict) -> None:
+    login_coach(client, trainer)
 
 
 def test_low_score_does_not_call_chat_or_style():
     trainer = _trainer()
+    _login(trainer)
     with (
         patch("app.main.get_settings", _settings),
         patch("app.main.embed_query", return_value=DENSE),
@@ -78,6 +89,7 @@ def test_low_score_does_not_call_chat_or_style():
 
 def test_in_scope_calls_chat_with_voice_wall_and_doc_citations():
     trainer = _trainer()
+    _login(trainer)
     with (
         patch("app.main.get_settings", _settings),
         patch("app.main.embed_query", return_value=DENSE),
@@ -110,6 +122,7 @@ def test_in_scope_calls_chat_with_voice_wall_and_doc_citations():
 
 def test_answer_without_markers_is_uncited():
     trainer = _trainer()
+    _login(trainer)
     with (
         patch("app.main.get_settings", _settings),
         patch("app.main.embed_query", return_value=DENSE),
@@ -152,6 +165,7 @@ def _sse_events(res) -> list[tuple[str, dict]]:
 
 def test_stream_gate_does_not_call_chat():
     trainer = _trainer()
+    _login(trainer)
     with (
         patch("app.main.get_settings", _settings),
         patch("app.main.embed_query", return_value=DENSE),
@@ -182,6 +196,7 @@ def test_stream_gate_does_not_call_chat():
 
 def test_stream_in_scope_tokens_then_done_with_citations():
     trainer = _trainer()
+    _login(trainer)
 
     def _tokens(_messages):
         yield "Fasted cardio is not required [1]."

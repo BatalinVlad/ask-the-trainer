@@ -4,16 +4,22 @@ from uuid import UUID, uuid4
 from fastapi.testclient import TestClient
 from sqlmodel import Session, select
 
-from app.db import Document, engine
+from app.db import Document, Trainer, engine
 from app.main import app
+from helpers import login_coach
 
 client = TestClient(app)
 
 
 def test_delete_document_removes_sqlite_and_qdrant_points():
     slug = f"t-{uuid4().hex[:8]}"
-    trainer = client.post("/trainers", json={"name": "Test", "slug": slug}).json()
-    trainer_id = trainer["id"]
+    with Session(engine) as db:
+        trainer = Trainer(name="Test", slug=slug)
+        db.add(trainer)
+        db.commit()
+        db.refresh(trainer)
+        trainer_id = str(trainer.id)
+    login_coach(client, {"id": trainer_id, "slug": slug})
     with Session(engine) as session:
         doc = Document(
             trainer_id=UUID(trainer_id),

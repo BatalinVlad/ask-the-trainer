@@ -22,6 +22,12 @@ class Settings(BaseSettings):
     chunk_overlap: int = 50
     top_k: int = 5
     style_top_k: int = 3
+    # Demo signing key. Set SESSION_SECRET in .env before sharing a deployment.
+    session_secret: str = "dev-session-change-me"
+    # Shared password for the four seeded demo accounts. Not a signup secret.
+    demo_password: str = "ask-the-trainer"
+    # When true, X-Trainer-Slug selects the coach for that request. Off unless set.
+    auth_dev_header: bool = False
 
 
 def get_settings() -> Settings:

@@ -2,6 +2,8 @@
 
 import { useCallback, useEffect, useRef, useState } from "react";
 
+import { enqueue, switchSession, useAccount } from "./session-client";
+
 type Trainer = { id: string; slug: string; name: string };
 type Doc = { id: string; title: string; filename: string; created_at: string };
 type Chunk = {
@@ -39,6 +41,7 @@ async function readError(res: Response): Promise<string> {
 }
 
 export function AdminConsole() {
+  const account = useAccount();
   const [trainers, setTrainers] = useState<Trainer[]>([]);
   const [docs, setDocs] = useState<Doc[]>([]);
   const [chunks, setChunks] = useState<Chunk[]>([]);
@@ -111,13 +114,22 @@ export function AdminConsole() {
   }, [refresh]);
 
   useEffect(() => {
-    if (!selectedId) return;
+    if (account?.role === "coach" && account.slug) setSelectedSlug(account.slug);
+  }, [account]);
+
+  useEffect(() => {
+    if (account?.role !== "coach" || !selectedId || !selected?.slug) return;
     const trainerId = selectedId;
+    const slug = selected.slug;
     let cancelled = false;
     setLoadingNotes(true);
-    void loadTrainer(trainerId)
+    void enqueue(async () => {
+      await switchSession(slug);
+      if (cancelled || selectedIdRef.current !== trainerId) return null;
+      return loadTrainer(trainerId);
+    })
       .then((payload) => {
-        if (cancelled) return;
+        if (cancelled || !payload) return;
         commitTrainer(trainerId, payload);
       })
       .catch((err: unknown) => {
@@ -130,7 +142,7 @@ export function AdminConsole() {
     return () => {
       cancelled = true;
     };
-  }, [selectedId, loadTrainer, commitTrainer]);
+  }, [account, selectedId, selected?.slug, loadTrainer, commitTrainer]);
 
   async function upload(file: File) {
     if (!selectedId) return;
@@ -181,6 +193,23 @@ export function AdminConsole() {
     ? chunks.filter((c) => c.doc_id === selectedDocId)
     : chunks;
 
+  if (!account) {
+    return <div className="min-h-0 flex-1 bg-background" />;
+  }
+
+  if (account.role !== "coach") {
+    return (
+      <div className="flex min-h-0 flex-1 items-center justify-center p-6">
+        <p className="text-sm text-muted">Coach login required.</p>
+      </div>
+    );
+  }
+
+  const visibleCoaches = trainers.filter(
+    (t) =>
+      (t.slug === "vlad" || t.slug === "nico" || t.slug === "rae") && t.slug === account.slug,
+  );
+
   return (
     <div className="flex min-h-0 flex-1 flex-col overflow-auto">
       <header className="border-b border-line px-5 py-3">
@@ -189,13 +218,10 @@ export function AdminConsole() {
           {loadingNotes && loadedId !== selectedId ? " · loading notes" : ""}
         </h1>
         <p className="mt-1 font-mono text-xs text-warn">
-          trainer_id comes from the picker. This is not security. A real app
-          would take it from the session, never from the client.
+          The picker switches the signed session. Notes load only for that coach.
         </p>
         <div className="mt-2 flex flex-wrap gap-1.5">
-          {trainers
-            .filter((t) => t.slug === "vlad" || t.slug === "nico")
-            .map((t) => (
+          {visibleCoaches.map((t) => (
             <button
               key={t.id}
               type="button"

@@ -16,6 +16,21 @@ class Trainer(SQLModel, table=True):
     id: UUID = Field(default_factory=uuid4, primary_key=True)
     slug: str = Field(index=True, unique=True)
     name: str
+    focus: str | None = None
+    bio: str | None = None
+    created_at: datetime = Field(default_factory=utcnow)
+
+
+class User(SQLModel, table=True):
+    """Human account. The coach they are talking to still lives in the session cookie."""
+
+    __tablename__ = "app_user"
+
+    id: UUID = Field(default_factory=uuid4, primary_key=True)
+    email: str = Field(index=True, unique=True)
+    password_hash: str
+    role: str
+    trainer_id: UUID | None = Field(default=None, foreign_key="trainer.id", index=True)
     created_at: datetime = Field(default_factory=utcnow)
 
 
@@ -67,6 +82,11 @@ def init_db() -> None:
             conn.execute(text("ALTER TABLE document ADD COLUMN content_hash TEXT"))
         if "index_status" not in cols:
             conn.execute(text("ALTER TABLE document ADD COLUMN index_status TEXT"))
+        trainer_cols = {row[1] for row in conn.execute(text("PRAGMA table_info(trainer)"))}
+        if "focus" not in trainer_cols:
+            conn.execute(text("ALTER TABLE trainer ADD COLUMN focus TEXT"))
+        if "bio" not in trainer_cols:
+            conn.execute(text("ALTER TABLE trainer ADD COLUMN bio TEXT"))
         conn.commit()
 
 

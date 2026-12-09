@@ -6,13 +6,13 @@ A web app where a client asks a coach a question. The bot answers:
 - **in their voice** (style card + few-shot),
 - and **refuses** with a fixed “I’d check with your coach” when retrieval is too weak.
 
-Two synthetic coaches: **Vlad** (flexible) and **Nico** (strict). `trainer_id` is on every chunk and query. Isolation is one Qdrant collection + a payload filter — not a collection per coach.
+Three synthetic coaches: **Vlad** (flexible), **Nico** (strict), and **Rae** (longevity). `trainer_id` is on every chunk and query. Isolation is one Qdrant collection + a payload filter — not a collection per coach.
 
 Portfolio goal: RAG you can debug (chunking, hybrid retrieval, score-gated refusal, citations, traces, eval, isolation). The demo is: same question, two cited claims, leak script green.
 
 **Content:** synthetic packs in `data/trainers/vlad/` and `data/trainers/nico/` (labeled `SYNTHETIC` in every file).
 
-**Current slice:** Stage 6 is in — screen isolation (in-flight UI races) + streaming on Ask. JSON `/ask` still used by eval and Debug. Still no rerank, no real auth.
+**Current slice:** Stage 8 is in — a password proves the human, and the signed session cookie still stores the coach id. A client can ask any coach. A coach can edit only their own notes. Profiles are display fields, not chunks. JSON `/ask` still used by eval and Debug. Still no rerank.
 
 ---
 
@@ -100,7 +100,7 @@ The UI is not a chat bubble that hides RAG. Sources and the trace panel (scores,
 - `trainer_id` is a **UUID**, not a name.
 - One Qdrant collection; `trainer_id` on every point; filter applied **server-side** in the single search function.
 - SQLite reads/writes for docs and style cards are scoped by the same id.
-- MVP auth is fake: id comes from the trainer picker. README says this is **not** security. A real app would take it from the session, never from the client.
+- Coach id is a signed session cookie (`att_session`). `POST /login` proves the human. `POST /session` with a slug looks the coach up and stores `trainer_id`. A coach account can open only their slug. Ask, stream, documents, chunks, and style routes reject a body or path id that does not match. Seed and upload also require that coach account. `AUTH_DEV_HEADER` honors `X-Trainer-Slug` for reads only when set; eval logs in as `{slug}@ask.local`, then `POST /session`.
 - Leak test: `eval/run_eval.py --leak` asks both coaches the contrast questions and fails if the other `trainer_id` appears in chunks, citations, or style hits.
 - Delete must drop both SQLite rows and Qdrant points so a removed doc cannot be retrieved.
 - Do **not** add collection-per-tenant. Filter + payload index is the whole story at this scale.
@@ -165,6 +165,7 @@ Packs (same file names + section titles so eval matches **section**, not just fi
 
 - Vlad: `data/trainers/vlad/` — 8 docs, style card, 15 Q&A, 12 eval rows
 - Nico: `data/trainers/nico/` — same shape, **disagrees on facts**
+- Rae: `data/trainers/rae/` — same shape, a third set of facts
 
 `POST /seed/{slug}` ingests that pack. `POST /seed` ingests every pack. One Qdrant `chunks` collection.
 
@@ -174,12 +175,12 @@ In-scope rows cite `expected_doc` + `expected_section`. Refuse rows: thyroid / m
 
 ### Distinct claims (must disagree)
 
-| Question | Vlad | Nico |
-| --- | --- | --- |
-| Is fasted cardio good for fat loss? | Not required. Fed cardio usually better. | Required on a cut. Fasted morning cardio is the default. |
-| Can I eat pizza on a cut? | Yes: pizza fits if the week fits. | No. Off-plan food is a stall. |
-| Track everything vs habits / 80-20? | Track 2–4 weeks, then loosen. | Weigh everything until the cut ends. |
-| Train or rest when sore? | DOMS is not a rest day. | Skip the body part; rest is recovery. |
+| Question | Vlad | Nico | Rae |
+| --- | --- | --- | --- |
+| Is fasted cardio good for fat loss? | Not required. Fed cardio usually better. | Required on a cut. Fasted morning cardio is the default. | Walk after breakfast. Fasted cardio is not the plan. |
+| Can I eat pizza on a cut? | Yes: pizza fits if the week fits. | No. Off-plan food is a stall. | One social meal, then the plate. |
+| Track everything vs habits / 80-20? | Track 2–4 weeks, then loosen. | Weigh everything until the cut ends. | Track protein and steps, not every gram. |
+| Train or rest when sore? | DOMS is not a rest day. | Skip the body part; rest is recovery. | A lighter day, not a hero day and not a skipped day. |
 
 Vlad phrases: `protein first`, `pizza fits if the week fits`, `DOMS is not a rest day`. Nico phrases: `fasted morning cardio is the default`, `off-plan food is a stall`, `weigh everything until the cut ends`.
 
@@ -267,13 +268,68 @@ Gate: the data-leak investigation is closed. Retrieval already isolates (`--leak
 
 **Done when:** switch coach mid-ask never paints the other coach’s notes or answer under this name; pizza still streams Vlad’s real claim; leak + inject eval still green.
 
-**Later:** a third coach, real auth (picker is still fake), production deploy.
+### Stage 7 — Session-backed coach identity
+
+The retrieval filter was already the right shape. The hole was the client sending `trainer_id`.
+
+- `POST /session` `{ slug }` logs in or switches. The signed cookie stores `trainer_id` and slug. `GET /session` reads it. `DELETE /session` logs out.
+- `POST /ask` and `POST /ask/stream` take the coach from the cookie. A body `trainer_id` that disagrees is **403 before retrieval**. No cookie and no enabled dev header is **401 before retrieval**.
+- Document upload, delete, chunk preview, and style routes require the path id to match the session.
+- Ask, Debug, and Admin switch with `POST /session`. In-flight replies still land on the slug that sent the question.
+- Eval calls `POST /session` before each JSON `/ask` (the test login). `X-Trainer-Slug` works only when `AUTH_DEV_HEADER` is on.
+- Health `stage` is `session`, API version `0.7.0`.
+
+**Done when:** asking as Vlad cannot retrieve Nico, including by sending Nico’s UUID; a logged-out ask does not run retrieval; leak and inject still use JSON `/ask`.
+
+Rae is the third coach and lives in the same `chunks` collection.
+
+### Stage 8 — Local accounts and coach profiles
+
+A password proves who the human is. The signed cookie still stores `trainer_id` and slug, and every search still filters on that id. Retrieval, chunking, the score gate, and Admin’s upload path stay as they are. One `chunks` collection. Style stays walled off from facts.
+
+WhatsApp is not this stage. A later source would store a raw export, then a person would split it into voice (style card and examples) and beliefs (cited notes).
+
+**Accounts.** Four seeded users, one dev password from `DEMO_PASSWORD` (documented in `.env.example`, hashed with stdlib PBKDF2). No signup. Startup creates them once, next to pack registration, and does not reset an existing password.
+
+- `client@ask.local` — role `client`, no coach. Can `POST /session` as Vlad, Nico, or Rae and ask.
+- `vlad@ask.local`, `nico@ask.local`, `rae@ask.local` — role `coach`, each bound to that trainer. `POST /session` accepts only their slug. Admin and seed work for that coach only.
+
+`User` in `api/app/db.py`: `email`, `password_hash`, `role`, nullable `trainer_id`. Cookie keys beside the coach keys: `user_id`, `role`, `email`. `DELETE /session` still clears the whole cookie. Switching coaches does not clear the user.
+
+**API.**
+
+- `POST /login` `{ email, password }` sets the user. A coach login also binds that trainer. Unknown email and a bad password both return 401.
+- `GET /me` returns `{ email, role, slug }` or 401. Separate from `GET /session`, because a client can be signed in and not have picked a coach yet.
+- `POST /session` requires a user (401), then the slug (404), then the role check (403 if a coach names another coach). No retrieval on those failures.
+- Upload, delete, style writes, and `POST /seed` require role `coach` and `user.trainer_id` equal to the session coach. A client with a valid coach session gets 403 before ingest.
+- `X-Trainer-Slug` stays a read path when `AUTH_DEV_HEADER` is on. It does not authorize writes.
+- Health `stage` becomes `account`, API version `0.8.0`.
+
+**Profiles.** `data/trainers/{slug}/profile.json`: `focus` (one line) and `bio` (two sentences), synthetic, same voice as the Ask blurbs. Loaded onto `Trainer.focus` and `Trainer.bio` when the pack row is registered. Returned by `GET /trainers`. Not a document, not a Qdrant point, not passed into the prompt.
+
+Ask shows `focus` on the coach chip and `bio` under the heading. Colors stay Vlad blue, Nico orange, Rae green.
+
+**UI.** Light `/login` in the Ask palette. Email, password, and the four demo addresses with the shared password on the page. Already signed in goes to `/`.
+
+- Ask, Debug, and Admin check `GET /me` and send a logged-out visitor to `/login`.
+- Nav shows the email and Log out. The Admin link is only for coaches.
+- A client sees all three coaches. A coach sees only their coach.
+- Load notes stays for that coach. A client sees “notes are not loaded” without the button.
+- Admin for a client is a short “coach login required” state, with no write buttons. The API still rejects the call.
+
+**Tests and eval.** Tests that call `POST /session` log in first. A client user covers coach switching. Seed, delete, and upload tests log in as the coach for that trainer. New cases: a coach cannot open another slug, a client cannot upload, a failed login does not search.
+
+`eval/run_eval.py` logs in as `{slug}@ask.local` before `POST /session`, same default password, so `--leak` and `--inject` still switch by logging in as each coach. Seed and attack stay on that coach’s account.
+
+**Done when:** a logged-out ask does not search; the client can ask any coach and cannot seed; a coach cannot open another coach’s session or notes; profiles show on Ask and are absent from chunks and citations; leak and inject still use JSON `/ask`.
+
+**Later:** production deploy. A hosted identity provider stays out.
 
 ---
 
 ## 8. Out of scope
 
-Real auth, payments, chat-history persistence, fine-tuning, agents / tool calling, per-tenant Qdrant collections, production deploy, a third coach.
+A hosted identity provider (Stage 8 is local seeded accounts, not Clerk or similar), payments, chat-history persistence, fine-tuning, agents / tool calling, per-tenant Qdrant collections, production deploy, WhatsApp import.
 
 Prompt injection from uploaded docs is a Stage 5 eval talking point, not a production hardening program.
 

@@ -2,7 +2,15 @@
 
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 
-type Trainer = { id: string; slug: string; name: string };
+import { enqueue, switchSession, useAccount } from "./session-client";
+
+type Trainer = {
+  id: string;
+  slug: string;
+  name: string;
+  focus?: string | null;
+  bio?: string | null;
+};
 type Pack = { slug: string; name: string };
 
 type Citation = {
@@ -96,7 +104,34 @@ const COACHES = [
     name: "Nico",
     blurb: "Strict contest prep. Short instructions, and the plan stays on the plan.",
   },
+  {
+    slug: "rae",
+    name: "Rae",
+    blurb: "Longevity first. Walk after breakfast, and one social meal, then the plate.",
+  },
 ] as const;
+
+function coachPaint(slug: string): { chip: string; avatar: string; bubble: string } {
+  if (slug === "nico") {
+    return {
+      chip: "border-[#f0b27a] bg-[#fff8f1] text-[#9a5414]",
+      avatar: "bg-[#ffe4c8] text-[#c56a1a]",
+      bubble: "border-[#f3ddc4]",
+    };
+  }
+  if (slug === "rae") {
+    return {
+      chip: "border-[#9dcebb] bg-[#f4fbf7] text-[#1d6b45]",
+      avatar: "bg-[#d7f0e4] text-[#1d6b45]",
+      bubble: "border-[#d5efe3]",
+    };
+  }
+  return {
+    chip: "border-[#8ec4ef] bg-white text-[#1f6aa5]",
+    avatar: "bg-[#d7ebfb] text-[#1f6aa5]",
+    bubble: "border-[#d5e6f5]",
+  };
+}
 
 const STARTERS = [
   "Is fasted cardio good for fat loss?",
@@ -160,6 +195,7 @@ function AnswerText({ text }: { text: string }) {
 }
 
 export function AskChat() {
+  const account = useAccount();
   const [trainers, setTrainers] = useState<Trainer[]>([]);
   const [packs, setPacks] = useState<Pack[]>([]);
   const [selectedSlug, setSelectedSlug] = useState<string>("vlad");
@@ -193,17 +229,27 @@ export function AskChat() {
     void refresh();
   }, [refresh]);
 
+  useEffect(() => {
+    if (account?.role === "coach" && account.slug) setSelectedSlug(account.slug);
+  }, [account]);
+
   const roster = useMemo(() => {
-    return COACHES.map((coach) => {
+    const rows = COACHES.map((coach) => {
       const pack = packs.find((item) => item.slug === coach.slug);
       const trainer = trainers.find((item) => item.slug === coach.slug);
       return {
         ...coach,
         name: pack?.name || trainer?.name || coach.name,
         id: trainer?.id,
+        focus: trainer?.focus ?? null,
+        bio: trainer?.bio ?? null,
       };
     });
-  }, [packs, trainers]);
+    if (account?.role === "coach" && account.slug) {
+      return rows.filter((coach) => coach.slug === account.slug);
+    }
+    return rows;
+  }, [packs, trainers, account]);
 
   const selected = roster.find((coach) => coach.slug === selectedSlug) ?? roster[0];
   const messages = threads[selected.slug] ?? [];
@@ -229,11 +275,11 @@ export function AskChat() {
     setBusy("load");
     setBanner(null);
     try {
-      const res = await fetch(`/api/seed/${slug}`, { method: "POST" });
-      if (!res.ok) {
-        setBanner("Those notes could not be loaded. Try again in a moment.");
-        return;
-      }
+      await enqueue(async () => {
+        await switchSession(slug);
+        const res = await fetch(`/api/seed/${slug}`, { method: "POST" });
+        if (!res.ok) throw new Error("load failed");
+      });
       await refresh();
     } catch {
       setBanner("Those notes could not be loaded. Try again in a moment.");
@@ -245,10 +291,9 @@ export function AskChat() {
   async function ask(text: string) {
     const question = text.trim();
     const askedSlug = selected.slug;
-    const askedId = selected.id;
     const askedName = selected.name;
     if (!question || busy) return;
-    if (!askedId) {
+    if (!selected.id) {
       setBanner(`Load ${askedName}'s notes before asking.`);
       return;
     }
@@ -281,10 +326,13 @@ export function AskChat() {
     setBusy("ask");
 
     try {
-      const res = await fetch("/api/ask/stream", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ trainer_id: askedId, question }),
+      const res = await enqueue(async () => {
+        const session = await switchSession(askedSlug);
+        return fetch("/api/ask/stream", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ trainer_id: session.trainer_id, question }),
+        });
       });
       if (!res.ok) throw new Error("ask failed");
       const body = await readAskStream(res, (token) => {
@@ -314,6 +362,10 @@ export function AskChat() {
     }
   }
 
+  if (!account) {
+    return <div className="theme-ask min-h-0 flex-1 bg-[#f4f8fc]" />;
+  }
+
   return (
     <div className="theme-ask flex min-h-0 flex-1 flex-col bg-[#f4f8fc] text-[#1a2b3c]">
       <div className="mx-auto flex min-h-0 w-full max-w-3xl flex-1 flex-col px-4 py-5 sm:px-6">
@@ -331,7 +383,7 @@ export function AskChat() {
           >
             {roster.map((coach) => {
               const active = coach.slug === selected.slug;
-              const nico = coach.slug === "nico";
+              const paint = coachPaint(coach.slug);
               return (
                 <button
                   key={coach.slug}
@@ -341,32 +393,37 @@ export function AskChat() {
                   onClick={() => {
                     setSelectedSlug(coach.slug);
                     setBanner(null);
+                    if (!coach.id) return;
+                    void enqueue(() => switchSession(coach.slug)).catch(() => {
+                      setBanner("Could not switch coach. Try again.");
+                    });
                   }}
                   className={`inline-flex items-center gap-2 rounded-full border px-3 py-1.5 text-sm font-medium shadow-sm ${
                     active
-                      ? nico
-                        ? "border-[#f0b27a] bg-[#fff8f1] text-[#9a5414]"
-                        : "border-[#8ec4ef] bg-white text-[#1f6aa5]"
+                      ? paint.chip
                       : "border-[#d7e6f4] bg-white/80 text-[#5d7286] hover:border-[#b9d4ea]"
                   }`}
                 >
                   <span
-                    className={`flex h-6 w-6 items-center justify-center rounded-full text-xs font-semibold ${
-                      nico
-                        ? "bg-[#ffe4c8] text-[#c56a1a]"
-                        : "bg-[#d7ebfb] text-[#1f6aa5]"
-                    }`}
+                    className={`flex h-6 w-6 items-center justify-center rounded-full text-xs font-semibold ${paint.avatar}`}
                   >
                     {coach.name.slice(0, 1)}
                   </span>
-                  {coach.name}
-                  {coach.id ? "" : " · load notes"}
+                  <span className="flex flex-col items-start leading-tight">
+                    <span>
+                      {coach.name}
+                      {coach.id ? "" : " · load notes"}
+                    </span>
+                    {coach.focus ? (
+                      <span className="text-[11px] font-normal">{coach.focus}</span>
+                    ) : null}
+                  </span>
                 </button>
               );
             })}
           </div>
           <p className="mt-2 max-w-xl text-sm leading-6 text-[#5d7286]">
-            {selected.blurb} This chat stays with {selected.name}.
+            {selected.bio || selected.blurb} This chat stays with {selected.name}.
           </p>
         </header>
 
@@ -381,14 +438,16 @@ export function AskChat() {
             <p className="text-sm text-[#1f5278]">
               {selected.name}&apos;s notes are not loaded yet.
             </p>
-            <button
-              type="button"
-              onClick={() => void loadNotes(selected.slug)}
-              disabled={busy !== null}
-              className="rounded-full bg-[#3b9ae1] px-3 py-1.5 text-sm font-medium text-white disabled:opacity-50"
-            >
-              {busy === "load" ? "Loading…" : `Load ${selected.name}'s notes`}
-            </button>
+            {account.role === "coach" ? (
+              <button
+                type="button"
+                onClick={() => void loadNotes(selected.slug)}
+                disabled={busy !== null}
+                className="rounded-full bg-[#3b9ae1] px-3 py-1.5 text-sm font-medium text-white disabled:opacity-50"
+              >
+                {busy === "load" ? "Loading…" : `Load ${selected.name}'s notes`}
+              </button>
+            ) : null}
           </div>
         ) : null}
 
@@ -434,20 +493,12 @@ export function AskChat() {
                 ) : (
                   <li key={message.id} className="flex justify-start gap-2.5">
                     <span
-                      className={`mt-0.5 flex h-8 w-8 shrink-0 items-center justify-center rounded-full text-xs font-semibold ${
-                        message.coachSlug === "nico"
-                          ? "bg-[#ffe4c8] text-[#c56a1a]"
-                          : "bg-[#d7ebfb] text-[#1f6aa5]"
-                      }`}
+                      className={`mt-0.5 flex h-8 w-8 shrink-0 items-center justify-center rounded-full text-xs font-semibold ${coachPaint(message.coachSlug).avatar}`}
                     >
                       {message.coachName.slice(0, 1)}
                     </span>
                     <div
-                      className={`max-w-[85%] rounded-2xl rounded-tl-md border bg-white px-4 py-3 shadow-sm ${
-                        message.coachSlug === "nico"
-                          ? "border-[#f3ddc4]"
-                          : "border-[#d5e6f5]"
-                      }`}
+                      className={`max-w-[85%] rounded-2xl rounded-tl-md border bg-white px-4 py-3 shadow-sm ${coachPaint(message.coachSlug).bubble}`}
                     >
                       {message.pending && !message.text ? (
                         <span className="flex h-6 items-center gap-1" aria-label="Writing">

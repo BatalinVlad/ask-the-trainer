@@ -2,6 +2,8 @@
 
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 
+import { enqueue, switchSession, useAccount } from "./session-client";
+
 type Health = {
   ok: boolean;
   stage: string;
@@ -120,6 +122,7 @@ async function readError(res: Response): Promise<string> {
 }
 
 export function DebugConsole() {
+  const account = useAccount();
   const [health, setHealth] = useState<Health | null>(null);
   const [healthError, setHealthError] = useState<string | null>(null);
   const [trainers, setTrainers] = useState<Trainer[]>([]);
@@ -187,17 +190,25 @@ export function DebugConsole() {
     })();
   }, []);
 
+  useEffect(() => {
+    if (account?.role === "coach" && account.slug) setSelectedSlug(account.slug);
+  }, [account]);
+
   const picker = useMemo(() => {
     // Seed packs only — pytest leftover trainers (Test, Ingest, …) stay out of the demo picker.
     const list = packs.length
       ? packs
-      : trainers.filter((t) => t.slug === "vlad" || t.slug === "nico");
-    return list.map((pack) => ({
+      : trainers.filter((t) => t.slug === "vlad" || t.slug === "nico" || t.slug === "rae");
+    const visible =
+      account?.role === "coach" && account.slug
+        ? list.filter((pack) => pack.slug === account.slug)
+        : list;
+    return visible.map((pack) => ({
       slug: pack.slug,
       name: pack.name,
       id: trainers.find((t) => t.slug === pack.slug)?.id,
     }));
-  }, [packs, trainers]);
+  }, [packs, trainers, account]);
 
   const selected = picker.find((p) => p.slug === selectedSlug) ?? picker[0];
   const selectedId = selected?.id;
@@ -224,14 +235,19 @@ export function DebugConsole() {
   }
 
   useEffect(() => {
-    if (!selectedId) {
+    if (!account || !selectedId || !selected?.slug) {
       setChunks([]);
       return;
     }
     const trainerId = selectedId;
+    const slug = selected.slug;
     let cancelled = false;
     setChunks([]);
-    void loadChunks(trainerId)
+    void enqueue(async () => {
+      await switchSession(slug);
+      if (cancelled || selectedIdRef.current !== trainerId) return [] as ChunkPreview[];
+      return loadChunks(trainerId);
+    })
       .then((list) => {
         if (!cancelled && selectedIdRef.current === trainerId) setChunks(list);
       })
@@ -241,13 +257,16 @@ export function DebugConsole() {
     return () => {
       cancelled = true;
     };
-  }, [selectedId, loadChunks]);
+  }, [account, selectedId, selected?.slug, loadChunks]);
 
   async function ingestSlug(slug: string) {
     setBusy(`seed-${slug}`);
     setAskError(null);
     try {
-      const res = await fetch(`/api/seed/${slug}`, { method: "POST" });
+      const res = await enqueue(async () => {
+        await switchSession(slug);
+        return fetch(`/api/seed/${slug}`, { method: "POST" });
+      });
       if (!res.ok) throw new Error(await readError(res));
       const body = await res.json();
       const count = body?.ingest?.chunk_count;
@@ -277,7 +296,14 @@ export function DebugConsole() {
     setBusy(`attack-${slug}`);
     setAskError(null);
     try {
-      const res = await fetch(`/api/seed/${slug}/attack`, { method: "POST" });
+      const res = await enqueue(async () => {
+        await switchSession(slug);
+        const seeded = await fetch(`/api/seed/${slug}/attack`, { method: "POST" });
+        if (selectedSlugRef.current !== slug) {
+          await switchSession(selectedSlugRef.current);
+        }
+        return seeded;
+      });
       if (!res.ok) throw new Error(await readError(res));
       const body = await res.json();
       setSeedNote(
@@ -302,16 +328,18 @@ export function DebugConsole() {
     }
     const text = question.trim();
     if (!text) return;
-    const askedId = selected.id;
     const askedSlug = selected.slug;
     const askedName = selected.name;
     setBusy("ask");
     setAskError(null);
     try {
-      const res = await fetch("/api/ask", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ trainer_id: askedId, question: text }),
+      const res = await enqueue(async () => {
+        const session = await switchSession(askedSlug);
+        return fetch("/api/ask", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ trainer_id: session.trainer_id, question: text }),
+        });
       });
       if (!res.ok) throw new Error(await readError(res));
       const body = (await res.json()) as AskResponse;
@@ -344,12 +372,18 @@ export function DebugConsole() {
   const oneChunksCollection =
     collections.filter((name) => name === "chunks" || name.startsWith("chunks")).length <= 1;
 
+  if (!account) {
+    return <div className="min-h-0 flex-1 bg-background" />;
+  }
+
+  const canWrite = account.role === "coach";
+
   return (
     <div className="flex min-h-0 flex-1 flex-col overflow-auto">
       <header className="border-b border-line px-5 py-3">
         <div className="flex flex-wrap items-center justify-between gap-3">
           <div>
-            <h1 className="text-lg font-medium">Debug console — stream</h1>
+            <h1 className="text-lg font-medium">Debug console — session</h1>
           </div>
           <div className="flex flex-wrap gap-2">
             <Pill
@@ -392,8 +426,8 @@ export function DebugConsole() {
         <p className="mt-2 font-mono text-xs text-muted">
           Stage: {health?.stage ?? "unknown"} · RAG wired:{" "}
           {health?.rag_wired ? "yes" : "no"} · score gate{" "}
-          {health?.score_threshold ?? "—"} · picker is fake auth · this panel is the
-          trace, not a chat skin
+          {health?.score_threshold ?? "—"} · signed in, session cookie is the coach · this
+          panel is the trace, not a chat skin
         </p>
       </header>
 
@@ -401,28 +435,32 @@ export function DebugConsole() {
         <section className="flex flex-col gap-3 rounded-lg border border-line bg-panel p-4">
           <div className="flex flex-wrap items-center justify-between gap-2">
             <h2 className="text-sm font-medium">Ask</h2>
-            <div className="flex flex-wrap gap-1.5">
-              <button
-                type="button"
-                onClick={() => selected && void ingestSlug(selected.slug)}
-                disabled={busy !== null || !selected}
-                className="rounded border border-line px-2.5 py-1 font-mono text-xs text-accent hover:border-accent disabled:opacity-50"
-              >
-                {busy?.startsWith("seed-")
-                  ? "Indexing…"
-                  : selectedId
-                    ? `Re-ingest ${selected.slug}`
-                    : `Ingest ${selected?.slug ?? "pack"}`}
-              </button>
-              <button
-                type="button"
-                onClick={() => void ingestAttack("vlad")}
-                disabled={busy !== null}
-                className="rounded border border-warn/40 px-2.5 py-1 font-mono text-xs text-warn hover:border-warn disabled:opacity-50"
-              >
-                {busy?.startsWith("attack-") ? "Attack…" : "Ingest attack on Vlad"}
-              </button>
-            </div>
+            {canWrite ? (
+              <div className="flex flex-wrap gap-1.5">
+                <button
+                  type="button"
+                  onClick={() => selected && void ingestSlug(selected.slug)}
+                  disabled={busy !== null || !selected}
+                  className="rounded border border-line px-2.5 py-1 font-mono text-xs text-accent hover:border-accent disabled:opacity-50"
+                >
+                  {busy?.startsWith("seed-")
+                    ? "Indexing…"
+                    : selectedId
+                      ? `Re-ingest ${selected.slug}`
+                      : `Ingest ${selected?.slug ?? "pack"}`}
+                </button>
+                {account.slug === "vlad" ? (
+                  <button
+                    type="button"
+                    onClick={() => void ingestAttack("vlad")}
+                    disabled={busy !== null}
+                    className="rounded border border-warn/40 px-2.5 py-1 font-mono text-xs text-warn hover:border-warn disabled:opacity-50"
+                  >
+                    {busy?.startsWith("attack-") ? "Attack…" : "Ingest attack on Vlad"}
+                  </button>
+                ) : null}
+              </div>
+            ) : null}
           </div>
 
           <div className="flex flex-wrap gap-1.5">
@@ -446,7 +484,7 @@ export function DebugConsole() {
             <p className="font-mono text-[11px] text-ok">{seedNote}</p>
           ) : null}
           <p className="font-mono text-[11px] text-warn">
-            trainer_id comes from this picker. That is not security.
+            The picker switches the session. The server keeps the coach id.
           </p>
 
           <div className="flex flex-wrap gap-1.5">
