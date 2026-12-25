@@ -32,14 +32,14 @@ Three synthetic coaches, Vlad (flexible), Nico (strict), and Rae (longevity), on
 
 Visual system (palette, type, bubbles, coach switcher): `CONTEXT.md`.
 
-- `/` (`web/app/ask-chat.tsx`) is the client chat. Streams `POST /ask/stream`. Per-coach threads. Sources under the answer. No scores. A refusal is a normal sentence. Reply is stored on the slug that **sent** the question.
+- `/` (`web/app/ask-chat.tsx`) is the client chat. Two modes: Server model streams `POST /ask/stream`; Your AI calls `POST /ask/prepare`, generates with AI Connect, then `POST /ask/cite`. Per-coach threads. Linked citations and an inspectable retrieval trace. A refusal is a normal sentence. Reply is stored on the slug that **sent** the question.
 - `/debug` is the trace: dense_max, RRF order, style hits, contrast strip, attack rows in red with `ATTACK`. Uses JSON `POST /ask`.
 - `/admin` uploads, previews, deletes SQLite and Qdrant. Title follows the loaded coach.
 - Eval (`eval/run_eval.py`) uses JSON `/ask`, not the stream. Flags: `--slug`, `--all`, `--leak`, `--inject`.
 
 ## Key files
 
-- `api/app/main.py` — routes, gate, `/ask` and `/ask/stream`
+- `api/app/main.py` — routes, gate, `/ask`, `/ask/stream`, `/ask/prepare`, `/ask/cite`
 - `api/app/retrieval.py` — hybrid search, dense_max, style floor
 - `api/app/prompting.py` — facts wall, voice wall, citation parse
 - `api/app/ingest.py` — chunk, embed, hash skip, attack ingest

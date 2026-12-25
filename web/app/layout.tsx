@@ -1,5 +1,7 @@
 import type { Metadata } from "next";
+import type { ReactNode } from "react";
 import { Geist, Geist_Mono } from "next/font/google";
+import { AiModeProvider } from "./aiconnect-provider";
 import { SiteNav } from "./site-nav";
 import "./globals.css";
 
@@ -14,19 +16,21 @@ const geistMono = Geist_Mono({
 });
 
 export const metadata: Metadata = {
-  title: "Ask the Trainer",
-  description: "Ask a coach, or open the debug console to see how answers are built.",
+  title: "Ask Coach Vlad",
+  description: "Ask a coach, inspect citations and retrieval traces, or answer with your own AI.",
 };
 
-export default function RootLayout({ children }: LayoutProps<"/">) {
+export default function RootLayout({ children }: { children: ReactNode }) {
   return (
     <html
       lang="en"
       className={`${geistSans.variable} ${geistMono.variable} h-full antialiased`}
     >
       <body className="flex h-dvh flex-col overflow-hidden">
-        <SiteNav />
-        {children}
+        <AiModeProvider>
+          <SiteNav />
+          {children}
+        </AiModeProvider>
       </body>
     </html>
   );

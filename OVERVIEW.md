@@ -199,4 +199,4 @@ When in doubt, run `api/.venv/Scripts/python.exe -m pytest tests -q` and `eval/r
 
 ---
 
-*Document reflects Stage 8 (local accounts and coach profiles). API health stage: `account`, version 0.8.0.*
+*Document reflects the AI Connect slice on top of Stage 8. API health stage: `aiconnect`, version 0.9.0. Ask can answer with the server model or with the visitor's AI Connect account. Retrieval, citations, and traces stay on the existing RAG path.*

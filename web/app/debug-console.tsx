@@ -76,6 +76,7 @@ type AskResponse = {
     reason?: string;
     chat_called?: boolean;
     trainer_slug?: string;
+    trainer_name?: string;
     [key: string]: unknown;
   };
 };
@@ -380,10 +381,10 @@ export function DebugConsole() {
 
   return (
     <div className="flex min-h-0 flex-1 flex-col overflow-auto">
-      <header className="border-b border-line px-5 py-3">
+      <header className="border-b border-line px-4 py-3 sm:px-5">
         <div className="flex flex-wrap items-center justify-between gap-3">
           <div>
-            <h1 className="text-lg font-medium">Debug console — session</h1>
+            <h1 className="text-lg font-medium">Debug console — Ask Coach Vlad</h1>
           </div>
           <div className="flex flex-wrap gap-2">
             <Pill
@@ -431,7 +432,7 @@ export function DebugConsole() {
         </p>
       </header>
 
-      <main className="grid flex-1 gap-4 p-4 lg:grid-cols-2">
+      <main className="grid flex-1 gap-4 p-3 sm:p-4 lg:grid-cols-2">
         <section className="flex flex-col gap-3 rounded-lg border border-line bg-panel p-4">
           <div className="flex flex-wrap items-center justify-between gap-2">
             <h2 className="text-sm font-medium">Ask</h2>

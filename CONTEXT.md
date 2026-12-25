@@ -1,17 +1,17 @@
-# Ask the Trainer — UI context
+# Ask Coach Vlad — UI context
 
 Two looks. Do not mix them.
 
 | Screen | Route | File | Look |
 | --- | --- | --- | --- |
 | Login | `/login` | `web/app/login-screen.tsx` | Ask palette. Email, password, four demo accounts. |
-| Ask | `/` | `web/app/ask-chat.tsx` | Light chat. No scores, traces, eval ids, or chunk dumps. |
+| Ask | `/` | `web/app/ask-chat.tsx` | Light chat plus an inspectable retrieval trace. Citations link to sources and trace rows. |
 | Debug | `/debug` | `web/app/debug-console.tsx` | Dark trace. Health, gate, RRF, style hits, raw JSON, chunks. |
 | Admin | `/admin` | `web/app/admin-console.tsx` | Same dark tokens as Debug. Documents, style card, examples. |
 
 Nav: `web/app/site-nav.tsx`. Ask link is calm (light). Debug and Admin stay dark. Root wrapper is `.theme-ask` on Ask only. `body:has(.theme-ask)` flips the page background.
 
-Shell (`web/app/layout.tsx`): `h-dvh flex flex-col overflow-hidden`. Nav is `shrink-0`. Each page is `min-h-0 flex-1` and scrolls inside itself. Fonts: Geist Sans (`--font-geist-sans`) and Geist Mono (`--font-geist-mono`). Tailwind v4. No component library.
+Shell (`web/app/layout.tsx`): `h-dvh flex flex-col overflow-hidden`. Nav is `shrink-0`. Each page is `min-h-0 flex-1` and scrolls inside itself. Fonts: Geist Sans (`--font-geist-sans`) and Geist Mono (`--font-geist-mono`). Tailwind v4. No component library. `AiModeProvider` wraps the tree so Ask can connect the visitor's AI.
 
 ## Cursor
 
@@ -34,7 +34,7 @@ Hard-coded on the Ask screen. Not the `:root` tokens.
 | Blue text | `#2b7eb8` | Nav wordmark, source titles. Active Vlad label `#1f6aa5`. |
 | Blue wash | `#d7ebfb` / `#e7f3fc` | Vlad avatar. “Notes not loaded” banner. |
 | Blue border | `#8ec4ef` / `#d5e6f5` | Active Vlad chip. Vlad answer card. Focus ring `#8ec4ef`. |
-| Orange | `#e08a3a` | Eyebrow “Your coach”. Active nav link. Starter hover. |
+| Orange | `#e08a3a` | Eyebrow. Active nav link. Starter hover. |
 | Orange wash | `#fff6ee` / `#ffe8d2` / `#fff8f1` | Starters. User bubble. Active Nico chip. |
 | Orange text | `#8a4e12` / `#6b3d0c` / `#9a5414` | Starters. User bubble. Active Nico label. |
 | Nico avatar | `#ffe4c8` / `#c56a1a` | Initial chip. Answer border `#f3ddc4` / `#f0b27a`. |
@@ -72,24 +72,23 @@ Vlad reads blue. Nico reads orange. Rae reads green. User speech is always the p
 
 ## Space and layout
 
-- Ask column: `max-w-3xl`, `px-4 py-5 sm:px-6`, sections `mt-3` / `mt-4`, chip gap `gap-2`.
-- Thread: `rounded-3xl border bg-white/70`, `px-3 py-4 sm:px-5`, messages `space-y-4`, bubbles `max-w-[85%]`.
+- Ask shell: `max-w-6xl`. Desktop splits chat and the retrieval trace. Mobile keeps the chat and opens the same trace in a sheet.
+- Thread: `rounded-3xl border bg-white/80`. User bubble peach. Coach bubble white with the coach border.
 - Composer sticks under the thread. Enter sends. Shift+Enter adds a line.
 - Debug and Admin: `gap-4 p-4`, two columns from `lg`. Inner previews scroll (`max-h-64` / `max-h-72`).
 
 ## Ask patterns
 
 - Coach switcher is a `radiogroup` of pills. One thread per slug. Switching coaches does not mix messages. The reply is stored on the slug that sent the question.
+- Two answer modes: **Your AI** (`POST /ask/prepare`, visitor model via AI Connect, `POST /ask/cite`) and **Server model** (`POST /ask/stream`). Debug and eval stay on JSON `POST /ask`.
+- Connect bar shows checking, missing wallet, disconnected, connected, and error. Connect opens the AI Connect window. Disconnect calls `client.disconnect()`.
 - Empty thread: one prompt plus starter chips (in-scope questions only, plain language, no eval ids).
-- User bubble: right, `rounded-2xl rounded-br-md`, peach.
-- Coach bubble: left, 8px initial, white card, `rounded-2xl rounded-tl-md`. Vlad border blue, Nico border peach. While tokens are in flight, three `ask-dot` pulses, then the text streams.
-- Notes sit under the answer, after a top border, only when the reply is finished and citations exist. Label “From the notes”. Title is `doc title · last heading segment`. Snippet is three lines, markdown `**` stripped. `[n]` in the answer is a blue superscript. Hide injection filenames; show the heading only.
-- A refusal is a normal sentence. No score, no “refused” badge.
-- Missing notes: blue banner and a `rounded-full` Load button (`POST /api/seed/{slug}`). Offline copy is one sentence.
-- Ask calls `POST /api/ask/stream`. Debug and eval stay on JSON `POST /api/ask`.
+- `[n]` in the answer is a linked citation. Sources sit under the answer. Clicking either highlights the matching trace chunk.
+- A refusal is a normal sentence. The trace still shows `score_gate` or `no_hits`.
+- Missing notes: blue banner and a Load button for the coach account.
 
 ## Do not
 
-- Put Debug tokens, health pills, or trace JSON on Ask.
 - Restyle Debug or Admin into the light palette.
 - Add a fourth coach color. Vlad is blue, Nico is orange, Rae is green, the user is peach.
+- Hide the retrieval trace on Ask. Debug-first RAG is the product.
