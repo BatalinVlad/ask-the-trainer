@@ -8,7 +8,7 @@ alwaysApply: false
 
 Before changing `web/`, follow `CONTEXT.md` at the repo root. That file is the palette, type, spacing, and component notes.
 
-- `/` is the light chat (`theme-ask`). No scores, traces, eval ids, or chunk dumps.
+- `/` is the light chat (`theme-ask`) with linked citations and an inspectable retrieval trace. Debug stays the full engineer console.
 - `/debug` and `/admin` stay on the dark `:root` tokens. Do not restyle them light.
 - Vlad is blue, Nico is orange, Rae is green, the user bubble is peach. Do not add a fourth coach color.
 - Ask streams `POST /api/ask/stream`. Debug stays on JSON `POST /api/ask`.

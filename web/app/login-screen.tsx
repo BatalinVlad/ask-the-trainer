@@ -1,6 +1,7 @@
 "use client";
 
 import { FormEvent, useEffect, useState } from "react";
+import { useRouter } from "next/navigation";
 
 import { fetchMe, loginAccount } from "./session-client";
 
@@ -18,14 +19,15 @@ export function LoginScreen() {
   const [password, setPassword] = useState("");
   const [error, setError] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
-  const [ready, setReady] = useState(false);
+  const [ready, setReady] = useState(true);
+  const router = useRouter();
 
   useEffect(() => {
     let cancelled = false;
     void fetchMe().then((me) => {
       if (cancelled) return;
       if (me) {
-        window.location.replace("/");
+        router.replace("/");
         return;
       }
       setReady(true);
@@ -33,7 +35,7 @@ export function LoginScreen() {
     return () => {
       cancelled = true;
     };
-  }, []);
+  }, [router]);
 
   async function onSubmit(event: FormEvent) {
     event.preventDefault();
@@ -41,7 +43,7 @@ export function LoginScreen() {
     setError(null);
     try {
       await loginAccount(email, password);
-      window.location.assign("/");
+      router.push("/");
     } catch (err) {
       setError(err instanceof Error ? err.message : "Those details did not match.");
       setBusy(false);
@@ -50,23 +52,24 @@ export function LoginScreen() {
 
   return (
     <div className="theme-ask flex min-h-0 flex-1 flex-col bg-[#f4f8fc] text-[#1a2b3c]">
-      <div className="mx-auto flex w-full max-w-3xl flex-1 flex-col px-4 py-5 sm:px-6">
+      <div className="mx-auto flex w-full max-w-lg flex-1 flex-col justify-center px-4 py-5 sm:px-6">
         <header>
           <p className="text-xs font-semibold uppercase tracking-[0.18em] text-[#e08a3a]">
             Sign in
           </p>
           <h1 className="mt-1 text-2xl font-semibold tracking-tight text-[#16324a]">
-            Ask the Trainer
+            Ask Coach Vlad
           </h1>
           <p className="mt-2 max-w-xl text-sm leading-6 text-[#5d7286]">
-            A client can ask Vlad, Nico, or Rae. A coach opens only their own notes.
+            A client can ask Vlad, Nico, or Rae. Answers stay cited, and the retrieval trace stays
+            inspectable. A coach opens only their own notes.
           </p>
         </header>
 
         {ready ? (
           <form
             onSubmit={(event) => void onSubmit(event)}
-            className="mt-4 max-w-md rounded-3xl border border-[#d7e6f4] bg-white/70 px-4 py-4"
+            className="mt-4 max-w-md rounded-3xl border border-[#d7e6f4] bg-white/80 px-5 py-5 shadow-sm"
           >
             <label className="block text-sm text-[#5d7286]" htmlFor="email">
               Email

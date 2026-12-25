@@ -9,8 +9,10 @@ def test_health_shape():
     assert res.status_code == 200
     body = res.json()
     assert body["api"] == "ok"
-    assert body["stage"] == "account"
+    assert body["stage"] == "aiconnect"
     assert body["auth"] == "account"
+    assert body["aiconnect"] is True
+    assert body["chat_key_required_for_aiconnect"] is False
     assert body["auth_dev_header"] is False
     assert body["rag_wired"] is True
     assert "style_points" in body

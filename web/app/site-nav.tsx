@@ -1,7 +1,7 @@
 "use client";
 
 import Link from "next/link";
-import { usePathname } from "next/navigation";
+import { usePathname, useRouter } from "next/navigation";
 import { useEffect, useState } from "react";
 
 import { fetchMe, logoutAccount, type Account } from "./session-client";
@@ -14,6 +14,7 @@ const LINKS = [
 
 export function SiteNav() {
   const path = usePathname();
+  const router = useRouter();
   const calm = path === "/" || path === "/login";
   const [account, setAccount] = useState<Account | null | undefined>(undefined);
 
@@ -40,7 +41,7 @@ export function SiteNav() {
           calm ? "text-[#2b7eb8]" : "font-mono tracking-widest text-muted"
         }`}
       >
-        Ask the Trainer
+        Ask Coach Vlad
       </p>
       {account
         ? links.map((link) => {
@@ -73,7 +74,7 @@ export function SiteNav() {
             type="button"
             onClick={() => {
               void logoutAccount().then(() => {
-                window.location.assign("/login");
+                router.push("/login");
               });
             }}
             className={`text-xs ${

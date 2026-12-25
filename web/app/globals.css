@@ -33,7 +33,10 @@ body {
 }
 
 body:has(.theme-ask) {
-  background: #f4f8fc;
+  background:
+    radial-gradient(1200px 480px at 10% -10%, #e7f3fc 0%, transparent 55%),
+    radial-gradient(900px 420px at 100% 0%, #fff6ee 0%, transparent 50%),
+    #f4f8fc;
   color: #1a2b3c;
 }
 

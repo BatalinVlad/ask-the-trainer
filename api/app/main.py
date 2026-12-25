@@ -32,7 +32,7 @@ from app.db import Document, StyleCard, StyleExample, Trainer, User, engine, get
 from app.llm import REFUSAL, chat_complete, chat_stream, embed_query
 from app.qdrant_store import STYLE_COLLECTION, ensure_collection, points_count
 
-STAGE = "account"
+STAGE = "aiconnect"
 
 
 @asynccontextmanager
@@ -48,7 +48,7 @@ async def lifespan(_app: FastAPI):
     yield
 
 
-app = FastAPI(title="Ask the Trainer", version="0.8.0", lifespan=lifespan)
+app = FastAPI(title="Ask Coach Vlad", version="0.9.0", lifespan=lifespan)
 # Added last so CORS stays outermost. The cookie holds the user and the coach.
 app.add_middleware(
     SessionMiddleware,
@@ -69,6 +69,17 @@ app.add_middleware(
 class AskBody(BaseModel):
     trainer_id: UUID | None = None
     question: str = Field(min_length=1)
+
+
+class CiteBody(BaseModel):
+    trainer_id: UUID | None = None
+    question: str = Field(min_length=1)
+    answer: str = Field(min_length=1)
+    chunks: list[dict] = Field(default_factory=list)
+    style_examples: list[dict] = Field(default_factory=list)
+    max_score: float = 0.0
+    threshold: float | None = None
+    style_error: str | None = None
 
 
 class SessionBody(BaseModel):
@@ -126,6 +137,15 @@ def _require_openai() -> None:
         raise HTTPException(
             status_code=503,
             detail="OPENAI_API_KEY is missing. Add it to .env and retry.",
+        )
+
+
+def _require_embeddings() -> None:
+    """Hybrid retrieval still embeds the question. Chat can run on the visitor's AI."""
+    if not get_settings().openai_api_key:
+        raise HTTPException(
+            status_code=503,
+            detail="OPENAI_API_KEY is missing. Retrieval embeddings still need it.",
         )
 
 
@@ -252,8 +272,62 @@ def _ask_json(prep: PreparedAsk, answer: str, *, chat_called: bool) -> dict:
             "chat_called": chat_called,
             "voice_walled": chat_called,
             "style_error": prep.style_error,
+            "generation": "server" if chat_called else "none",
         },
     }
+
+
+def _prepare_json(prep: PreparedAsk) -> dict:
+    """Retrieval result for AI Connect. The chat model is never called here."""
+    if prep.refuse_reason or prep.messages is None:
+        payload = _ask_json(prep, REFUSAL, chat_called=False)
+        payload["ready"] = False
+        payload["messages"] = None
+        payload["generation"] = "none"
+        return payload
+    return {
+        "ready": True,
+        "messages": prep.messages,
+        "answer": None,
+        "citations": [],
+        "generation": "aiconnect",
+        "trace": {
+            "chunks": prep.result.chunks,
+            "style_examples": prep.style_examples,
+            "max_score": prep.result.max_score,
+            "dense_max": prep.result.max_score,
+            "threshold": prep.threshold,
+            "refused": False,
+            "reason": "prepared",
+            "question": prep.question,
+            "trainer_slug": prep.trainer_slug,
+            "trainer_name": prep.trainer_name,
+            "chat_called": False,
+            "voice_walled": True,
+            "style_error": prep.style_error,
+            "generation": "aiconnect",
+        },
+    }
+
+
+def _cite_json(trainer: Trainer, body: CiteBody) -> dict:
+    """Map [n] in a visitor-model answer onto the chunks prepare already returned."""
+    threshold = body.threshold if body.threshold is not None else get_settings().score_threshold
+    prep = PreparedAsk(
+        trainer_slug=trainer.slug,
+        trainer_name=trainer.name,
+        question=body.question,
+        result=retrieval.SearchResult(chunks=body.chunks, max_score=body.max_score),
+        threshold=threshold,
+        style_examples=body.style_examples,
+        style_error=body.style_error,
+        messages=None,
+        refuse_reason=None,
+    )
+    payload = _ask_json(prep, body.answer, chat_called=True)
+    payload["trace"]["generation"] = "aiconnect"
+    payload["trace"]["chat_called"] = True
+    return payload
 
 
 def _sse(event: str, data: dict) -> str:
@@ -282,6 +356,8 @@ def health():
         },
         "auth": "account",
         "auth_dev_header": settings.auth_dev_header,
+        "aiconnect": True,
+        "chat_key_required_for_aiconnect": False,
     }
 
 
@@ -639,3 +715,39 @@ def ask_stream(body: AskBody, request: Request, session: Session = Depends(get_s
             "X-Accel-Buffering": "no",
         },
     )
+
+
+@app.post("/ask/prepare")
+def ask_prepare(body: AskBody, request: Request, session: Session = Depends(get_session)):
+    """Retrieve and gate. AI Connect mode generates in the browser on the visitor's account."""
+    trainer = _coach_for_ask(body, request, session)
+    _require_embeddings()
+    try:
+        prep = _prepare_ask(trainer, body.question, session)
+    except HTTPException:
+        raise
+    except Exception as exc:
+        raise HTTPException(status_code=502, detail=f"retrieval failed: {exc}") from exc
+    return _prepare_json(prep)
+
+
+@app.post("/ask/cite")
+def ask_cite(body: CiteBody, request: Request, session: Session = Depends(get_session)):
+    """Citations for an answer the visitor's model wrote. Does not retrieve or call chat."""
+    trainer = active_trainer(request, session)
+    if body.trainer_id is not None and body.trainer_id != trainer.id:
+        raise HTTPException(
+            status_code=403,
+            detail="trainer_id does not match the session",
+        )
+    owned = []
+    for chunk in body.chunks:
+        chunk_trainer = str(chunk.get("trainer_id") or "")
+        if chunk_trainer and chunk_trainer != str(trainer.id):
+            raise HTTPException(
+                status_code=403,
+                detail="citation chunk does not match the session",
+            )
+        owned.append(chunk)
+    body.chunks = owned
+    return _cite_json(trainer, body)
